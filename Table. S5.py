@@ -7,12 +7,12 @@ For CEE manuscript submission.
 
 Models:
 M0: DSAD(t-1)
-M1: Established climate modes(t-1)
-M2: Established climate modes(t-1) + DSAD(t-1)
-M3: Niño3.4(t-1)
-M4: DSAD(t-1) + Niño3.4(t-1)
-M5: Niño3.4(t-3)
-M6: DSAD(t-1) + Niño3.4(t-3)
+M1: Niño 3.4(t)
+M2: Niño 3.4(t) + DSAD(t-1)
+M3: Niño 3.4(t-1)
+M4: Niño 3.4(t-1) + DSAD(t-1)
+M5: Niño 3.4(t) + Niño 3.4(t-1)
+M6: Niño 3.4(t) + Niño 3.4(t-1) + DSAD(t-1)
 
 Statistics:
 R-squared and RMSE.
@@ -51,16 +51,12 @@ OUTPUT_DIR.mkdir(
 YEAR_COL = 'year'
 TARGET_COL = 'YFT_CPUE'
 
-# Original climate index columns
+# Required climate indices
 CLIMATE_INDICES = [
     'DSADI',
-    'N34',
-    'PDO',
-    'SAMI',
-    'AMVI',
-    'SASDI',
-    'SIOD'
+    'N34'
 ]
+
 
 # ============================================================
 # 3. Read and validate data
@@ -86,7 +82,7 @@ if missing_cols:
 
 df = df[required_cols].copy()
 
-# Convert to numeric
+# Convert columns to numeric
 for col in required_cols:
 
     df[col] = pd.to_numeric(
@@ -120,14 +116,18 @@ df = df.sort_values(
 """
 Calendar-year alignment:
 
-YFT_CPUE(t) is paired with climate indices at t-1 or t-3.
+YFT_CPUE(t) is paired with:
+
+    DSADI(t-1)
+    N34(t)
+    N34(t-1)
 
 For example:
 
 YFT_CPUE(2000)
     DSADI(1999)
+    N34(2000)
     N34(1999)
-    N34(1997)
 
 The alignment is based on actual calendar years,
 rather than row-based shifting.
@@ -137,19 +137,9 @@ LAG_CONFIG = {
 
     'DSAD_t1': ('DSADI', 1),
 
-    'N34_t1': ('N34', 1),
+    'N34_t0': ('N34', 0),
 
-    'PDO_t1': ('PDO', 1),
-
-    'SAM_t1': ('SAMI', 1),
-
-    'AMV_t1': ('AMVI', 1),
-
-    'SASD_t1': ('SASDI', 1),
-
-    'SIOD_t1': ('SIOD', 1),
-
-    'N34_t3': ('N34', 3)
+    'N34_t1': ('N34', 1)
 
 }
 
@@ -158,7 +148,7 @@ data = df[
     [YEAR_COL, TARGET_COL]
 ].copy()
 
-# Merge each lagged predictor by calendar year
+# Merge each climate predictor by calendar year
 for new_name, (source_col, lag) in LAG_CONFIG.items():
 
     temp = df[
@@ -180,7 +170,7 @@ for new_name, (source_col, lag) in LAG_CONFIG.items():
         data,
         temp,
         on=YEAR_COL,
-        how='inner',
+        how='left',
         validate='one_to_one'
     )
 
@@ -192,7 +182,14 @@ for new_name, (source_col, lag) in LAG_CONFIG.items():
 """
 All seven models use exactly the same observations.
 
-This ensures that differences in R2 and RMSE
+The common sample requires complete data for:
+
+    YFT_CPUE(t)
+    DSAD(t-1)
+    Niño 3.4(t)
+    Niño 3.4(t-1)
+
+This ensures that differences in R-squared and RMSE
 are not caused by different sample sizes.
 """
 
@@ -252,37 +249,21 @@ MODEL_SPECS = {
     'M1': {
 
         'predictors': [
-            'N34_t1',
-            'PDO_t1',
-            'SAM_t1',
-            'AMV_t1',
-            'SASD_t1',
-            'SIOD_t1'
+            'N34_t0'
         ],
 
-        'label': (
-            'Niño3.4 + PDO + SAM + AMV + '
-            'SASD + SIOD (t-1)'
-        )
+        'label': 'Niño 3.4 (t)'
 
     },
 
     'M2': {
 
         'predictors': [
-            'DSAD_t1',
-            'N34_t1',
-            'PDO_t1',
-            'SAM_t1',
-            'AMV_t1',
-            'SASD_t1',
-            'SIOD_t1'
+            'N34_t0',
+            'DSAD_t1'
         ],
 
-        'label': (
-            'DSAD + Niño3.4 + PDO + SAM + '
-            'AMV + SASD + SIOD (t-1)'
-        )
+        'label': 'Niño 3.4 (t) + DSAD (t-1)'
 
     },
 
@@ -292,39 +273,46 @@ MODEL_SPECS = {
             'N34_t1'
         ],
 
-        'label': 'Niño3.4 (t-1)'
+        'label': 'Niño 3.4 (t-1)'
 
     },
 
     'M4': {
 
         'predictors': [
-            'DSAD_t1',
-            'N34_t1'
+            'N34_t1',
+            'DSAD_t1'
         ],
 
-        'label': 'DSAD (t-1) + Niño3.4 (t-1)'
+        'label': 'Niño 3.4 (t-1) + DSAD (t-1)'
 
     },
 
     'M5': {
 
         'predictors': [
-            'N34_t3'
+            'N34_t0',
+            'N34_t1'
         ],
 
-        'label': 'Niño3.4 (t-3)'
+        'label': (
+            'Niño 3.4 (t) + Niño 3.4 (t-1)'
+        )
 
     },
 
     'M6': {
 
         'predictors': [
-            'DSAD_t1',
-            'N34_t3'
+            'N34_t0',
+            'N34_t1',
+            'DSAD_t1'
         ],
 
-        'label': 'DSAD (t-1) + Niño3.4 (t-3)'
+        'label': (
+            'Niño 3.4 (t) + Niño 3.4 (t-1) '
+            '+ DSAD (t-1)'
+        )
 
     }
 
@@ -332,7 +320,7 @@ MODEL_SPECS = {
 
 
 # ============================================================
-# 7. Fit OLS models and calculate R2 and RMSE
+# 7. Fit OLS models and calculate R-squared and RMSE
 # ============================================================
 
 def calculate_regression(
@@ -340,6 +328,27 @@ def calculate_regression(
     predictors,
     target
 ):
+    """
+    Fit an ordinary least-squares regression model.
+
+    Parameters
+    ----------
+    data : pandas.DataFrame
+        Predictor data.
+    predictors : list
+        Names of independent variables.
+    target : pandas.Series
+        Dependent variable.
+
+    Returns
+    -------
+    model : statsmodels regression results
+        Fitted OLS model.
+    r2 : float
+        In-sample R-squared.
+    rmse : float
+        In-sample root mean square error.
+    """
 
     # Independent variables
     X = data[predictors].copy()
@@ -535,4 +544,6 @@ print('3. Table_S5_regression_results.txt')
 
 print('4. Individual_model_summaries.txt')
 
-print('5. Regression data are available in memory as df_model.')
+print(
+    '5. Regression data are available in memory as df_model.'
+)
