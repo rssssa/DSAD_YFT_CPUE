@@ -1,853 +1,1636 @@
+#DSAD-YFT CPUE expanding-window conditional hindcasts
 # -*- coding: utf-8 -*-
 """
-ENSO-adjusted partial-correlation analysis of SWIDI and atmospheric/oceanic fields.
+DSAD-YFT CPUE expanding-window conditional hindcasts
+===================================================
 
-This script calculates grid-point partial correlations between the annual
-SWIDI index and lagged 12-month climate fields while controlling for the
-concurrent annual ENSO index. It retains the original temporal windows,
-monthly preprocessing, spatial domains, radial-wind calculation, and figure
-layout of the source analysis.
+Fifteen forecasting schemes (evaluated over the years specified in VALIDATION_WINDOWS):
+    The original seven schemes are retained, and eight schemes using ENSO(t)
+    are added. The eight added schemes comprise four baselines and their
+    corresponding DSAD(t-1)-augmented versions.
 
-For each grid point, both SWIDI and the climate response are linearly
-residualized against the same-year ENSO index. The partial correlation is
-then calculated as the Pearson correlation between the two residual series.
+New ENSO(t) schemes:
+    ENSO(t)
+    ENSO(t) + CPUE(t-1)
+    ENSO(t) + ENSO(t-1)
+    ENSO(t) + ENSO(t-1) + CPUE(t-1)
+    Each of the four schemes above is also fitted with DSAD(t-1).
 
-The default ENSO alignment is ENSO(Y) with SWIDI(Y), where Y is the SWIDI
-reference year. This is configurable through ENSO_YEAR_OFFSET.
+Input CSV columns:
+    year, YFT_CPUE, N34_1970, N34, DSADI
+
+Assumed input alignment:
+    YFT_CPUE : regional-mean YFT CPUE anomaly in year t
+    N34_1970 : Niño 3.4 index in year t
+    N34      : Niño 3.4 index in year t-1
+    DSADI    : DSAD index in year t-1
+
+IMPORTANT INTERPRETATION:
+    Models containing ENSO(t) are contemporaneous conditional hindcasts,
+    because the target-year ENSO index is used to estimate YFT CPUE(t).
+    They are not one-year-ahead operational forecasts available before year t.
+
+CPUE(t-1) is matched by calendar year, not by shifting rows after
+dropping missing values.
+
+All fitted models:
+    - use OLS with an intercept;
+    - estimate predictor means and standard deviations from training
+      data at each forecast origin only;
+    - use the same common complete-case training years at each origin.
+
+The paired individual-year (non-block) bootstrap intervals are approximate
+conditional intervals based on the already-generated paired forecast errors.
+Each validation year is resampled independently with replacement, using the
+same resampled indices for both models. Models are not refitted within
+bootstrap resamples, so model-fitting uncertainty is not included. This
+procedure does not preserve temporal autocorrelation and therefore relies
+on an approximate independence assumption for the resampled annual errors.
+The validation period is configurable through VALIDATION_WINDOWS.
+
+The figure output includes one combined figure with RMSE and Delta RMSE panels.
+No time-series line plots or annual forecast-error line plots are generated.
+
+IMPORTANT:
+If detrending, standardization, EOF estimation, index-region selection, or
+other preprocessing used the full record, interpret the results as
+conditional hindcasts given those preprocessed series, not fully
+leakage-free operational forecasts.
+
+The script prints model performance, paired comparisons, fold-wise
+coefficients, predictions, and training-window information. All stdout/stderr
+messages are saved to full_analysis_log.txt. PNG figures are exported at
+500 dpi, with vector PDF versions.
 """
+
 from pathlib import Path
-import re
+import json
+import sys
+import platform
+import warnings
+import traceback
+
 import numpy as np
 import pandas as pd
-import xarray as xr
 import matplotlib.pyplot as plt
-import cartopy.crs as ccrs
-import cartopy.feature as cfeature
-from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
-from scipy.stats import t as student_t
+
 
 # =============================================================================
-# ANALYSIS OVERVIEW
-# =============================================================================
-# Temporal convention:
-#   SWIDI is indexed by reference year Y (1969–2020). The SWID reference
-#   window starts in April(Y), corresponding to the three-month displacement
-#   specified in the source analysis. Climate response windows start at
-#   April(Y) + 0, 3, 6, or 9 months and each cover 12 consecutive months.
-#
-# ENSO adjustment:
-#   The annual ENSO index is matched to the SWIDI reference year by default
-#   (ENSO(Y) with SWIDI(Y)). At each grid point, OLS residualization with an
-#   intercept is used to remove the linear association with ENSO from both
-#   SWIDI and the climate response. The partial correlation is the correlation
-#   between these two residual series. Change ENSO_YEAR_OFFSET if the intended
-#   annual alignment differs.
-#
-# Monthly field preprocessing:
-#   Remove the calendar-month climatology and linearly detrend each grid-point
-#   monthly anomaly series before constructing the 12-month response means.
-#   SWIDI is linearly detrended and standardized. ENSO detrending is configurable.
-#
-# Significance:
-#   Pointwise two-sided t tests use df = N_eff - k - 2, where k = 1 control
-#   variable (ENSO), giving df = N_eff - 3. N_eff is estimated from the full
-#   weighted sum of products of the lagged autocorrelations of the residualized
-#   SWIDI and response series. No spatial multiple-testing adjustment is applied.
-#
-# Mapping:
-#   Shading shows partial correlation coefficients (r_partial).
-#   The 10-m wind arrows show partial regression slopes (m s-1 per SWIDI SD)
-#   after linear adjustment for ENSO; they are not correlation vectors.
-#
-# Outputs:
-#   Partial-correlation maps (PDF/PNG) and grid-point statistics (NetCDF).
+# 0. USER SETTINGS
 # =============================================================================
 
-# ------------------------------ USER SETTINGS -------------------------------
-# Project directory (the directory containing this script)
-PROJECT_DIR = Path(__file__).resolve().parent
+INPUT_CSV = Path("input_data.csv")
+OUTPUT_DIR = Path("hindcast_results")
 
-# Root directory containing all input datasets
-DATA_DIR = PROJECT_DIR / 'data'
+VALIDATION_WINDOWS = [
+    (2000, 2021),
+]
 
-# Input CSV file containing the annual SWID index and its corresponding years.
-# The CSV should include the columns specified by SWIDI_COLUMN and SWIDI_YEAR_COLUMN.
-SWIDI_CSV = DATA_DIR / 'indices' / 'annual_swidi_index.csv'
-SWIDI_COLUMN = 'SWID'
-SWIDI_YEAR_COLUMN = 'year'  # set None ONLY if rows are exactly in chronological order
-CSV_ENCODING = 'gbk'
+TRAIN_START_YEAR = None       # None = all eligible years before target year
+MIN_TRAIN_ROWS = 20
 
-# Annual ENSO index used as the concurrent control variable.
-# By default, ENSO is read from the same CSV as SWIDI. If it is stored in a
-# separate file, change ENSO_CSV and ENSO_YEAR_COLUMN accordingly.
-ENSO_CSV = SWIDI_CSV
-ENSO_COLUMN = 'N34'  # e.g. annual Niño-3.4 index; change to the actual column name
-ENSO_YEAR_COLUMN = SWIDI_YEAR_COLUMN
-ENSO_YEAR_OFFSET = 0  # 0 means ENSO(Y) is paired with SWIDI(Y)
-ENSO_DETREND = True   # set False if the supplied ENSO series is already detrended
-ENSO_STANDARDIZE = True
+YEAR_COLUMN = "year"
+CPUE_COLUMN = "YFT_CPUE"
+ENSO_T0_COLUMN = "N34_1970"   # ENSO(t)
+ENSO_T1_COLUMN = "N34"        # ENSO(t-1)
+DSAD_T1_COLUMN = "DSADI"      # DSAD(t-1)
 
-# Input ERA5 NetCDF file containing monthly mean sea-level pressure (msl)
-# and 10-m zonal and meridional wind components (u10 and v10).
-WIND_SLP_FILE = DATA_DIR / 'era5' / 'wind_slp_monthly.nc'
+BOOTSTRAP_REPS = 5000
+RANDOM_SEED = 20261207
 
-# Input NetCDF file containing monthly 925-hPa zonal (u) and meridional (v) winds.
-WIND925_FILE = DATA_DIR / 'era5' / 'wind_925hpa_monthly.nc'
-WIND925_U_VARIABLE = 'u'
-WIND925_V_VARIABLE = 'v'
-WIND925_LEVEL_HPA = 925
+MAKE_FIGURES = True
+SHOW_FIGURES = True           # True: display figures directly in Python/Spyder
+SAVE_PNG = True
+SAVE_PDF = True
+FIGURE_DPI = 500
+LOG_FILENAME = "full_analysis_log.txt"
 
-# Directory containing monthly ERSSTv5 sea surface temperature (SST) NetCDF files.
-# Files must retain the original ersst.v5.YYYYMM.nc naming convention.
-SST_DIR = DATA_DIR / 'sst'
-SST_GLOB = 'ersst.v5.*.nc'
+PRINT_ALL_PREDICTIONS = True
+PRINT_ALL_COEFFICIENTS = True
+PRINT_ALL_TRAINING_WINDOWS = True
+PRINT_ALL_PAIRED_COMPARISONS = True
 
-# Directory for generated partial-correlation fields (NetCDF) and figures (PDF/PNG).
-OUTPUT_DIR = PROJECT_DIR / 'output' / 'SWIDI_ENSO_adjusted_partial_correlation'
-START_YEAR, END_YEAR = 1969, 2020  # DSAD reference years; YFT response 1970–2021
-SWID_ANCHOR_MONTH = 4  # Apr(Y): DSAD leads SWID by 3 months
-# SWIDI rows must be aligned to DSAD reference years Y=1969–2020.
-LAGS = (0, 3, 6, 9)
-# Physical definition of radial wind: outward from a FIXED geographic centre.
-# Replace the example centre with the centre defined in your manuscript.
-RADIAL_CENTER_LON, RADIAL_CENTER_LAT = 65.0, -30.0  # EXAMPLE ONLY: replace
-MAP_EXTENT = (20, 290, -60, 30)  # lon W/E in degrees east, lat S/N
-# Restrict processing to domain, with margin for plotting; avoids global ERA5 load.
-DATA_EXTENT = (15, 295, -65, 35)
-ALPHA = 0.05
-MIN_VALID_MONTHS = 12
-MIN_VALID_YEARS = 12
-QUIVER_STRIDE = 5
-QUIVER_SCALE = 7.0
-QUIVER_KEY = 0.3
-ONLY_SIGNIFICANT_VECTORS = False
-# Partial correlation coefficients are dimensionless and bounded by [-1, 1].
-PARTIAL_CORR_LEVELS = np.arange(-1.0, 1.01, 0.1)
-FIG_DPI = 300
-
-plt.rcParams.update({'font.family': 'Times New Roman', 'font.size': 10,
-                     'axes.linewidth': 0.8, 'pdf.fonttype': 42,
-                     'ps.fonttype': 42, 'axes.unicode_minus': False})
+PREPROCESSING_NOTE = (
+    "Input climate indices and CPUE anomalies are used as supplied. If "
+    "detrending, standardization, EOF estimation, index selection, or other "
+    "preprocessing used the full record, results are conditional hindcasts "
+    "given those series, not fully leakage-free operational forecasts. "
+    "Models using ENSO(t) additionally condition on target-year ENSO and "
+    "must not be interpreted as forecasts issued before year t."
+)
 
 
-def standardize_coordinates(da):
-    rename = {}
-    for target, names in {'time': ('time', 'valid_time', 'date'),
-                          'lat': ('lat', 'latitude'),
-                          'lon': ('lon', 'longitude')}.items():
-        name = next((k for k in names if k in da.coords or k in da.dims), None)
-        if name is None:
-            raise ValueError(f'{da.name}: missing {target} coordinate')
-        if name != target:
-            rename[name] = target
-    da = da.rename(rename)
-    for dim in tuple(da.dims):
-        if dim not in ('time', 'lat', 'lon'):
-            if da.sizes[dim] != 1:
-                raise ValueError(f'{da.name}: select extra dimension {dim} explicitly')
-            da = da.isel({dim: 0}, drop=True)
-    da = da.transpose('time', 'lat', 'lon')
-    da = da.assign_coords(lon=da.lon % 360).sortby('lon').sortby('lat')
-    if np.unique(da.lon).size != da.sizes['lon']:
-        raise ValueError('Duplicate longitude after normalization')
-    return da
+# =============================================================================
+# 1. MODEL DEFINITIONS
+# =============================================================================
+
+# All models use OLS with an intercept. CPUE(t-1) is matched by calendar year.
+# Models containing ENSO(t) are contemporaneous conditional hindcasts.
+
+MODEL_FEATURES = {
+    # Original seven schemes (retained)
+    "M0_CPUE_OLS": ["CPUE_lag1"],
+    "ENSO_t1": ["N34_lag1"],
+    "DSAD_t1": ["DSADI_lag1"],
+    "ENSO_t1_DSAD": ["N34_lag1", "DSADI_lag1"],
+    "M1_CPUE_DSAD": ["CPUE_lag1", "DSADI_lag1"],
+    "A2_CPUE_ENSO_t1": ["CPUE_lag1", "N34_lag1"],
+    "A2_CPUE_ENSO_t1_DSAD": ["CPUE_lag1", "N34_lag1", "DSADI_lag1"],
+
+    # Four new ENSO(t) baseline schemes
+    "ENSO_t0": ["N34_t0"],
+    "ENSO_t0_CPUE": ["N34_t0", "CPUE_lag1"],
+    "ENSO_t0_ENSO_t1": ["N34_t0", "N34_lag1"],
+    "ENSO_t0_ENSO_t1_CPUE": ["N34_t0", "N34_lag1", "CPUE_lag1"],
+
+    # The same four schemes with DSAD(t-1) added
+    "ENSO_t0_DSAD": ["N34_t0", "DSADI_lag1"],
+    "ENSO_t0_CPUE_DSAD": ["N34_t0", "CPUE_lag1", "DSADI_lag1"],
+    "ENSO_t0_ENSO_t1_DSAD": ["N34_t0", "N34_lag1", "DSADI_lag1"],
+    "ENSO_t0_ENSO_t1_CPUE_DSAD": [
+        "N34_t0", "N34_lag1", "CPUE_lag1", "DSADI_lag1"
+    ],
+}
+
+MODELS = list(MODEL_FEATURES.keys())
+
+# Fixed order for the RMSE bar chart, following the user's requested sequence:
+# a=ENSO(t), b=ENSO(t-1), c=CPUE(t-1), d=DSAD(t-1)
+# a, b, d, c, a+d, b+d, c+d, a+b, a+b+d, a+c, a+c+d,
+# b+c, b+c+d, a+b+c, a+b+c+d
+BAR_MODEL_ORDER = [
+    "ENSO_t0",                         # a
+    "ENSO_t1",                         # b
+    "DSAD_t1",                         # d
+    "M0_CPUE_OLS",                     # c
+    "ENSO_t0_DSAD",                    # a + d
+    "ENSO_t1_DSAD",                    # b + d
+    "M1_CPUE_DSAD",                   # c + d
+    "ENSO_t0_ENSO_t1",                 # a + b
+    "ENSO_t0_ENSO_t1_DSAD",            # a + b + d
+    "ENSO_t0_CPUE",                    # a + c
+    "ENSO_t0_CPUE_DSAD",               # a + c + d
+    "A2_CPUE_ENSO_t1",                 # b + c
+    "A2_CPUE_ENSO_t1_DSAD",            # b + c + d
+    "ENSO_t0_ENSO_t1_CPUE",            # a + b + c
+    "ENSO_t0_ENSO_t1_CPUE_DSAD",       # a + b + c + d
+]
+
+BAR_LABELS = {
+    "DSAD_t1": "DSAD(t−1)",
+    "ENSO_t1": "ENSO(t−1)",
+    "ENSO_t1_DSAD": "ENSO(t−1) + DSAD(t−1)",
+    "M0_CPUE_OLS": "CPUE(t−1) (OLS)",
+    "M1_CPUE_DSAD": "CPUE(t−1) + DSAD(t−1)",
+    "A2_CPUE_ENSO_t1": "CPUE(t−1) + ENSO(t−1)",
+    "A2_CPUE_ENSO_t1_DSAD": "CPUE(t−1) + ENSO(t−1) + DSAD(t−1)",
+    "ENSO_t0": "ENSO(t)",
+    "ENSO_t0_CPUE": "ENSO(t) + CPUE(t−1)",
+    "ENSO_t0_ENSO_t1": "ENSO(t) + ENSO(t−1)",
+    "ENSO_t0_ENSO_t1_CPUE": "ENSO(t) + ENSO(t−1) + CPUE(t−1)",
+    "ENSO_t0_DSAD": "ENSO(t) + DSAD(t−1)",
+    "ENSO_t0_CPUE_DSAD": "ENSO(t) + CPUE(t−1) + DSAD(t−1)",
+    "ENSO_t0_ENSO_t1_DSAD": "ENSO(t) + ENSO(t−1) + DSAD(t−1)",
+    "ENSO_t0_ENSO_t1_CPUE_DSAD": (
+        "ENSO(t) + ENSO(t−1) + CPUE(t−1) + DSAD(t−1)"
+    ),
+}
+
+MODEL_LABELS = {
+    "M0_CPUE_OLS": "M0: CPUE(t-1), OLS",
+    "ENSO_t1": "ENSO(t-1) alone",
+    "DSAD_t1": "DSAD(t-1) alone",
+    "ENSO_t1_DSAD": "ENSO(t-1) + DSAD(t-1)",
+    "M1_CPUE_DSAD": "M1: CPUE(t-1) + DSAD(t-1)",
+    "A2_CPUE_ENSO_t1": "CPUE(t-1) + ENSO(t-1)",
+    "A2_CPUE_ENSO_t1_DSAD": "CPUE(t-1) + ENSO(t-1) + DSAD(t-1)",
+    "ENSO_t0": "ENSO(t) alone",
+    "ENSO_t0_CPUE": "ENSO(t) + CPUE(t-1)",
+    "ENSO_t0_ENSO_t1": "ENSO(t) + ENSO(t-1)",
+    "ENSO_t0_ENSO_t1_CPUE": "ENSO(t) + ENSO(t-1) + CPUE(t-1)",
+    "ENSO_t0_DSAD": "ENSO(t) + DSAD(t-1)",
+    "ENSO_t0_CPUE_DSAD": "ENSO(t) + CPUE(t-1) + DSAD(t-1)",
+    "ENSO_t0_ENSO_t1_DSAD": "ENSO(t) + ENSO(t-1) + DSAD(t-1)",
+    "ENSO_t0_ENSO_t1_CPUE_DSAD": (
+        "ENSO(t) + ENSO(t-1) + CPUE(t-1) + DSAD(t-1)"
+    ),
+}
+
+PLOT_LABELS = BAR_LABELS.copy()
+
+# Retain the six user-specified core colours and use related tints/shades
+# for the additional ENSO(t) schemes.
+MODEL_COLORS = {
+    "M0_CPUE_OLS": "#C55645",
+    "M1_CPUE_DSAD": "#972D36",
+    "A2_CPUE_ENSO_t1": "#73ABCF",
+    "A2_CPUE_ENSO_t1_DSAD": "#354898",
+    "ENSO_t1": "#FAAE5F",
+    "DSAD_t1": "#6B6B6B",
+    "ENSO_t1_DSAD": "#A8B4DB",
+    "ENSO_t0": "#D98B7D",
+    "ENSO_t0_CPUE": "#A9CFE3",
+    "ENSO_t0_ENSO_t1": "#F7C98F",
+    "ENSO_t0_ENSO_t1_CPUE": "#969696",
+    "ENSO_t0_DSAD": "#B34C5A",
+    "ENSO_t0_CPUE_DSAD": "#4777AE",
+    "ENSO_t0_ENSO_t1_DSAD": "#D99A45",
+    "ENSO_t0_ENSO_t1_CPUE_DSAD": "#383838",
+}
+
+FEATURE_LABELS = {
+    "CPUE_lag1": "CPUE(t-1)",
+    "N34_t0": "ENSO(t)",
+    "N34_lag1": "ENSO(t-1)",
+    "DSADI_lag1": "DSAD(t-1)",
+}
+
+# All models use the same complete-case years for fair comparisons.
+ALL_REQUIRED_COLUMNS = [
+    "YFT_CPUE", "CPUE_lag1", "N34_t0", "N34_lag1", "DSADI_lag1"
+]
+
+# Positive Delta_RMSE means the candidate (DSAD-added) model has lower RMSE.
+PAIRED_COMPARISONS = [
+    # Original DSAD increment comparisons
+    (
+        "M0_CPUE_OLS", "M1_CPUE_DSAD",
+        "Added_DSAD_beyond_M0_CPUE_OLS"
+    ),
+    (
+        "A2_CPUE_ENSO_t1", "A2_CPUE_ENSO_t1_DSAD",
+        "Added_DSAD_beyond_A2_ENSO_t1"
+    ),
+    (
+        "ENSO_t1", "ENSO_t1_DSAD",
+        "Added_DSAD_beyond_ENSO_t1_alone"
+    ),
+
+    # New ENSO(t)-based DSAD increment comparisons
+    (
+        "ENSO_t0", "ENSO_t0_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_alone"
+    ),
+    (
+        "ENSO_t0_CPUE", "ENSO_t0_CPUE_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_CPUE"
+    ),
+    (
+        "ENSO_t0_ENSO_t1", "ENSO_t0_ENSO_t1_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1"
+    ),
+    (
+        "ENSO_t0_ENSO_t1_CPUE", "ENSO_t0_ENSO_t1_CPUE_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1_CPUE"
+    ),
+
+    # Retain the original comparisons of adding ENSO(t-1)
+    (
+        "M0_CPUE_OLS", "A2_CPUE_ENSO_t1",
+        "Added_ENSO_t1_beyond_M0"
+    ),
+    (
+        "M1_CPUE_DSAD", "A2_CPUE_ENSO_t1_DSAD",
+        "Added_ENSO_t1_beyond_M1"
+    ),
+]
+
+# =============================================================================
+# 2. GENERAL UTILITIES
+# =============================================================================
+
+def print_section(title):
+    line = "=" * 100
+    print("\n" + line)
+    print(title)
+    print(line)
 
 
-def spatial_subset(da):
-    west, east, south, north = DATA_EXTENT
-    if west >= east:
-        raise ValueError('DATA_EXTENT must not cross the 0/360 seam')
-    return da.sel(lon=slice(west, east), lat=slice(south, north))
+def print_dataframe(title, df, max_rows=None, float_format="%.5f"):
+    print(f"\n--- {title} ---")
+    if df is None or len(df) == 0:
+        print("[No rows]")
+        return
+    with pd.option_context(
+        "display.max_rows", max_rows if max_rows is not None else None,
+        "display.max_columns", None,
+        "display.width", 240,
+        "display.max_colwidth", 80,
+    ):
+        print(df.to_string(index=False, float_format=lambda x: float_format % x))
 
 
-def ensure_monthly(da):
-    months = pd.DatetimeIndex(da.time.values).to_period('M')
-    if len(months) == 0:
-        raise ValueError(f'{da.name}: empty monthly field')
-    if months.has_duplicates or not months.is_monotonic_increasing:
-        raise ValueError(f'{da.name}: duplicate or unordered months')
-    if not months.equals(pd.period_range(months[0], months[-1], freq='M')):
-        raise ValueError(f'{da.name}: missing monthly timestamps')
-    start = pd.Period(f'{START_YEAR}-{SWID_ANCHOR_MONTH:02d}', freq='M')
-    end = start + (END_YEAR - START_YEAR) * 12 + 11 + max(LAGS)
-    if months[0] > start or months[-1] < end:
-        raise ValueError(f'{da.name}: needs complete monthly coverage {start} to {end}')
-    return da
+def save_figure(fig, outdir, stem):
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    if SAVE_PNG:
+        path = outdir / f"{stem}.png"
+        fig.savefig(path, dpi=FIGURE_DPI, bbox_inches="tight")
+        print(f"[Figure saved] {path}")
+    if SAVE_PDF:
+        path = outdir / f"{stem}.pdf"
+        fig.savefig(path, bbox_inches="tight")
+        print(f"[Figure saved] {path}")
 
 
-def read_era5(var):
-    with xr.open_dataset(WIND_SLP_FILE) as ds:
-        if var not in ds:
-            raise KeyError(f'{var} not in {WIND_SLP_FILE}; found {list(ds.data_vars)}')
-        da = spatial_subset(standardize_coordinates(ds[var]))
-        da = da.sel(time=slice(f'{START_YEAR}-01-01',
-                               f'{END_YEAR + 2}-12-31')).load()
-        units = str(da.attrs.get('units', '')).lower().replace(' ', '')
-    ensure_monthly(da)
-    if var == 'msl':
-        if units in ('pa', 'pascal', 'pascals'):
-            da = da / 100.0
-        elif units not in ('hpa', 'mbar', 'millibar'):
-            raise ValueError(f'msl units {units!r} not recognized')
-        da.attrs['units'] = 'hPa'
-    elif units not in ('m/s', 'ms-1', 'ms**-1', 'm.s-1'):
-        raise ValueError(f'{var} units {units!r} not recognized')
-    return da
+# =============================================================================
+# 3. READ AND ALIGN INPUT DATA
+# =============================================================================
 
-
-def read_925_wind(component):
-    """Read genuine 925-hPa u/v; never substitute 10-m wind."""
-    var = WIND925_U_VARIABLE if component == 'u' else WIND925_V_VARIABLE
-    if not WIND925_FILE.is_file():
-        raise FileNotFoundError(f'925-hPa wind file not found: {WIND925_FILE}')
-    with xr.open_dataset(WIND925_FILE) as ds:
-        if var not in ds:
-            raise KeyError(f'{var!r} not found in {WIND925_FILE}; available: {list(ds.data_vars)}')
-        da = ds[var]
-        level_names = ('pressure_level', 'level', 'plev', 'isobaricInhPa', 'isobaricInPa')
-        level_name = next((name for name in level_names if name in da.coords), None)
-        if level_name is not None:
-            levels = np.asarray(da[level_name].values, dtype=float)
-            target = WIND925_LEVEL_HPA * (100 if np.nanmax(levels) > 2000 else 1)
-            if not np.any(np.isclose(levels, target)):
-                raise ValueError(f'{var}: 925 hPa not present in {level_name}: {levels}')
-            da = da.sel({level_name: levels[np.argmin(abs(levels-target))]})
-        else:
-            # Single-level files are allowed only if metadata explicitly identifies 925 hPa.
-            meta = ' '.join(str(da.attrs.get(k, '')) for k in
-                            ('long_name', 'standard_name', 'level', 'pressure_level', 'description'))
-            meta += ' ' + ' '.join(str(ds.attrs.get(k, '')) for k in ('level', 'description'))
-            if '925' not in meta:
-                raise ValueError(f'{var}: no pressure-level coordinate or explicit 925-hPa metadata; '
-                                 'cannot verify that these are 925-hPa winds')
-        da = spatial_subset(standardize_coordinates(da))
-        da = da.sel(time=slice(f'{START_YEAR}-01-01', f'{END_YEAR + 2}-12-31')).load()
-        units = str(da.attrs.get('units', '')).lower().replace(' ', '')
-    ensure_monthly(da)
-    if units not in ('m/s', 'ms-1', 'ms**-1', 'm.s-1'):
-        raise ValueError(f'{var}: unrecognized 925-hPa wind units {units!r}')
-    return da
-
-
-def read_ersst():
-    files = sorted(SST_DIR.glob(SST_GLOB))
-    if not files:
-        raise FileNotFoundError(f'No SST files in {SST_DIR}')
-    # Explicit YYYYMM parsing ensures chronological selection, no blind reshape.
-    monthly_files = {}
-    import re
-    for path in files:
-        match = re.fullmatch(r'ersst\.v5\.(\d{6})\.nc', path.name)
-        if match:
-            if match.group(1) in monthly_files:
-                raise ValueError('Duplicate ERSST month')
-            monthly_files[match.group(1)] = path
-    start = pd.Period(f'{START_YEAR}-{SWID_ANCHOR_MONTH:02d}', freq='M')
-    end = start + (END_YEAR - START_YEAR) * 12 + 11 + max(LAGS)
-    months = pd.period_range(start, end, freq='M')
-    arrays = []
-    for month in months:
-        key = month.strftime('%Y%m')
-        if key not in monthly_files:
-            raise FileNotFoundError(f'Missing ERSST file for {key}')
-        with xr.open_dataset(monthly_files[key]) as ds:
-            raw = ds['sst'].squeeze(drop=True)
-            lat_name = 'lat' if 'lat' in raw.coords else 'latitude'
-            lon_name = 'lon' if 'lon' in raw.coords else 'longitude'
-            da = raw.rename({lat_name: 'lat', lon_name: 'lon'}).transpose('lat', 'lon')
-            da = da.assign_coords(lon=da.lon % 360).sortby('lon').sortby('lat')
-            west, east, south, north = DATA_EXTENT
-            da = da.sel(lon=slice(west, east), lat=slice(south, north)).load()
-            # ERSST sea-ice sentinel; do not replace missing ocean with zero.
-            da = da.where(~np.isclose(da, -1.8, atol=1e-6))
-            arrays.append(da.expand_dims(time=[month.to_timestamp()]))
-    out = xr.concat(arrays, dim='time')
-    ensure_monthly(out)
-    return out
-
-
-def monthly_anomaly_detrend(da):
-    da = da.groupby('time.month') - da.groupby('time.month').mean('time', skipna=True)
-    def detrend(y):
-        y = np.asarray(y, float)
-        good = np.isfinite(y)
-        z = np.full(y.shape, np.nan)
-        if good.sum() >= 3:
-            x = np.arange(y.size, dtype=float)
-            z[good] = y[good] - np.polyval(np.polyfit(x[good], y[good], 1), x[good])
-        return z
-    return xr.apply_ufunc(detrend, da, input_core_dims=[['time']],
-                          output_core_dims=[['time']], vectorize=True,
-                          dask='parallelized', output_dtypes=[float],
-                          dask_gufunc_kwargs={'allow_rechunk': True}).transpose('time', 'lat', 'lon')
-
-
-def annual_window(da, lag):
-    out = []
-    for year in range(START_YEAR, END_YEAR + 1):
-        start = pd.Period(f'{year}-{SWID_ANCHOR_MONTH:02d}', freq='M') + lag
-        expected = pd.period_range(start, periods=12, freq='M')
-        begin, end = expected[0], expected[-1]
-        window = da.sel(time=slice(begin.to_timestamp(), end.to_timestamp(how='end')))
-        actual = pd.DatetimeIndex(window.time.values).to_period('M')
-        if not actual.equals(expected):
-            raise ValueError(f'Incomplete lag {lag} months, index year {year}')
-        avg = window.mean('time', skipna=True).where(window.count('time') >= MIN_VALID_MONTHS)
-        out.append(avg.expand_dims(year=[year]))
-    return xr.concat(out, dim='year')
-
-
-def read_annual_index(csv_path, value_column, year_column, name,
-                      year_offset=0, detrend=True, standardize=True):
-    """
-    Read an annual index and align it to the SWIDI reference-year coordinate.
-
-    `year_offset=0` pairs the value labelled year Y with SWIDI reference year Y.
-    For example, `year_offset=-1` pairs the value from year Y-1 with SWIDI(Y).
-    If `year_column` is None, rows must be in exact chronological order over
-    the required source years.
-    """
-    if not csv_path.is_file():
-        raise FileNotFoundError(f'Index CSV not found: {csv_path}')
-
-    df = pd.read_csv(csv_path, encoding=CSV_ENCODING)
-    if value_column not in df.columns:
-        raise KeyError(
-            f'Column {value_column!r} not found in {csv_path}. '
-            f'Available columns: {list(df.columns)}'
+def read_input(path):
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Input CSV not found:\n{path}\n"
+            "Please edit INPUT_CSV in section 0."
         )
 
-    reference_years = np.arange(START_YEAR, END_YEAR + 1, dtype=int)
-    source_years = reference_years + int(year_offset)
+    try:
+        df = pd.read_csv(path, encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        df = pd.read_csv(path, encoding="gb18030")
 
-    if year_column is None:
-        if len(df) != len(reference_years):
-            raise ValueError(
-                f'{csv_path}: without a year column, the CSV must contain '
-                f'exactly {len(reference_years)} rows in chronological order.'
-            )
-        values = pd.to_numeric(
-            df[value_column], errors='coerce'
-        ).to_numpy(dtype=float)
-    else:
-        if year_column not in df.columns:
-            raise KeyError(
-                f'Year column {year_column!r} not found in {csv_path}.'
-            )
-        year_values = pd.to_numeric(df[year_column], errors='raise').to_numpy()
-        if not np.isfinite(year_values).all():
-            raise ValueError(f'{csv_path}: year column contains non-finite values.')
-        if not np.allclose(year_values, np.round(year_values)):
-            raise ValueError(f'{csv_path}: year column must contain integer years.')
-        year_values = np.round(year_values).astype(int)
-        if pd.Index(year_values).has_duplicates:
-            raise ValueError(f'{csv_path}: duplicate years in {year_column!r}.')
+    return df
 
-        value_series = pd.Series(
-            pd.to_numeric(df[value_column], errors='coerce').to_numpy(dtype=float),
-            index=year_values
-        )
-        missing_years = source_years[~np.isin(source_years, value_series.index)]
-        if missing_years.size:
-            raise ValueError(
-                f'{csv_path}: missing required years '
-                f'{missing_years.tolist()} for {name}.'
-            )
-        values = value_series.reindex(source_years).to_numpy(dtype=float)
 
-    valid = np.isfinite(values)
-    if valid.sum() < MIN_VALID_YEARS:
+def prepare_data(df):
+    df = df.copy()
+    df.columns = df.columns.astype(str).str.strip()
+
+    if df.columns.duplicated().any():
+        raise ValueError("Duplicate column names detected in the input CSV.")
+
+    required_original = [
+        YEAR_COLUMN,
+        CPUE_COLUMN,
+        ENSO_T0_COLUMN,
+        ENSO_T1_COLUMN,
+        DSAD_T1_COLUMN,
+    ]
+
+    missing = [col for col in required_original if col not in df.columns]
+    if missing:
         raise ValueError(
-            f'{name}: only {valid.sum()} valid annual values; '
-            f'at least {MIN_VALID_YEARS} are required.'
+            f"Missing input columns: {missing}\n"
+            f"Available columns: {df.columns.tolist()}"
         )
 
-    processed = values.copy()
+    if len(set(required_original)) != len(required_original):
+        raise ValueError("The five input column names must be different.")
 
-    if detrend:
-        processed[valid] = (
-            values[valid]
-            - np.polyval(
-                np.polyfit(source_years[valid], values[valid], 1),
-                source_years[valid]
-            )
+    df = df[required_original].rename(columns={
+        YEAR_COLUMN: "year",
+        CPUE_COLUMN: "YFT_CPUE",
+        ENSO_T0_COLUMN: "N34_t0",
+        ENSO_T1_COLUMN: "N34_lag1",
+        DSAD_T1_COLUMN: "DSADI_lag1",
+    })
+
+    for col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="raise")
+
+    years = df["year"].to_numpy(dtype=float)
+    if (
+        not np.all(np.isfinite(years))
+        or np.any(years != np.floor(years))
+    ):
+        raise ValueError("The year column must contain integer, non-missing years.")
+
+    df["year"] = df["year"].astype(int)
+
+    if df["year"].duplicated().any():
+        duplicates = df.loc[df["year"].duplicated(False), "year"].tolist()
+        raise ValueError(f"Duplicate target years found: {duplicates}")
+
+    df = df.sort_values("year").reset_index(drop=True)
+
+    numeric_cols = [c for c in df.columns if c != "year"]
+    df[numeric_cols] = df[numeric_cols].replace([np.inf, -np.inf], np.nan)
+
+    # Match CPUE(t-1) by previous calendar year.
+    cpue_by_year = df.set_index("year")["YFT_CPUE"]
+    df["CPUE_lag1"] = cpue_by_year.reindex(df["year"] - 1).to_numpy()
+
+    df["CPUE_lag_year"] = df["year"] - 1
+    df["ENSO_t0_year_assumed"] = df["year"]
+    df["ENSO_t1_year_assumed"] = df["year"] - 1
+    df["DSAD_t1_year_assumed"] = df["year"] - 1
+
+    df["eligible_common"] = df[ALL_REQUIRED_COLUMNS].notna().all(axis=1)
+
+    return df
+
+
+def print_input_diagnostics(data, input_csv):
+    print_section("INPUT DATA AND ALIGNMENT DIAGNOSTICS")
+
+    print(f"Input CSV: {Path(input_csv).resolve()}")
+    print(f"Python version: {sys.version.split()[0]}")
+    print(f"Platform: {platform.platform()}")
+    print(f"NumPy version: {np.__version__}")
+    print(f"Pandas version: {pd.__version__}")
+    print(f"Matplotlib version: {plt.matplotlib.__version__}")
+
+    print(f"\\nNumber of rows: {len(data)}")
+    print(f"Year range: {data['year'].min()}-{data['year'].max()}")
+    print(f"Number of unique years: {data['year'].nunique()}")
+    print(f"Number of common complete-case years: {int(data['eligible_common'].sum())}")
+
+    print("\nInput variable alignment:")
+    print("  YFT_CPUE  : target-year regional-mean YFT CPUE anomaly, year t")
+    print("  N34_1970  : Niño 3.4 index at t")
+    print("  N34       : Niño 3.4 index at t-1")
+    print("  DSADI     : DSAD index at t-1")
+    print("  CPUE_lag1 : YFT CPUE matched from the previous calendar year")
+
+    print("\nMissing values after deriving CPUE(t-1):")
+    missing = data[
+        ["YFT_CPUE", "CPUE_lag1", "N34_t0", "N34_lag1", "DSADI_lag1"]
+    ].isna().sum()
+    print(missing.to_string())
+
+    print("\nCommon complete-case year range:")
+    common_years = data.loc[data["eligible_common"], "year"]
+    if len(common_years):
+        print(
+            f"  First={common_years.min()}, last={common_years.max()}, "
+            f"N={len(common_years)}"
         )
+        print(f"  Complete-case years: {common_years.tolist()}")
+    else:
+        print("  No common complete-case years.")
 
-    if standardize:
-        mean_value = np.mean(processed[valid])
-        sd_value = np.std(processed[valid], ddof=1)
-        if not np.isfinite(sd_value) or sd_value <= 0:
-            raise ValueError(f'{name}: zero or invalid standard deviation.')
-        processed[valid] = (processed[valid] - mean_value) / sd_value
+    print("\nModel formulas:")
+    for model in MODELS:
+        terms = " + ".join(FEATURE_LABELS[x] for x in MODEL_FEATURES[model])
+        print(f"  {model}: CPUE(t) = intercept + {terms} + error")
 
-    return xr.DataArray(
-        processed,
-        dims=['year'],
-        coords={'year': reference_years},
-        name=name
-    )
+    print("\nValidation windows:")
+    for start, end in VALIDATION_WINDOWS:
+        print(f"  {start}-{end}: {end - start + 1} target years")
 
-
-def read_swidi():
-    """Read, linearly detrend, and standardize SWIDI."""
-    return read_annual_index(
-        csv_path=SWIDI_CSV,
-        value_column=SWIDI_COLUMN,
-        year_column=SWIDI_YEAR_COLUMN,
-        name='SWIDI_standardized',
-        year_offset=0,
-        detrend=True,
-        standardize=True
-    )
+    print("\nPreprocessing caution:")
+    print("  " + PREPROCESSING_NOTE)
 
 
-def read_enso():
-    """Read the annual ENSO control index and align it to SWIDI reference years."""
-    return read_annual_index(
-        csv_path=ENSO_CSV,
-        value_column=ENSO_COLUMN,
-        year_column=ENSO_YEAR_COLUMN,
-        name='ENSO_control',
-        year_offset=ENSO_YEAR_OFFSET,
-        detrend=ENSO_DETREND,
-        standardize=ENSO_STANDARDIZE
-    )
+# =============================================================================
+# 4. OLS FITTING
+# =============================================================================
 
-
-def partial_correlation_neff(x, z, y):
+def fit_predict_ols(train, test, features, model_name, target_year):
     """
-    Calculate grid-point partial correlations between x and y, controlling z.
+    OLS with intercept.
 
-    At each grid point:
-      1. Select years with valid x (SWIDI), z (ENSO), and y (field) values.
-      2. Regress x and y separately on an intercept and z.
-      3. Correlate the two residual series to obtain the partial correlation.
-      4. Calculate the partial regression slope of y on x, conditional on z.
-      5. Estimate N_eff from the full weighted lagged-autocorrelation product
-         of the residualized x and y series.
-
-    With one control variable, the effective degrees of freedom are
-    df = N_eff - 1 - 2 = N_eff - 3.
+    Predictors are standardized using training-set means and SDs only.
+    Returned raw-unit coefficients are algebraically equivalent to fitting
+    ordinary least squares directly to the unstandardized predictors.
     """
-    if not np.array_equal(y.year.values, x.year.values):
-        raise ValueError('SWIDI years and response-window years are misaligned.')
-    if not np.array_equal(y.year.values, z.year.values):
-        raise ValueError('ENSO years and response-window years are misaligned.')
+    x = train[features].to_numpy(dtype=float)
+    y = train["YFT_CPUE"].to_numpy(dtype=float)
+    x_new = test[features].to_numpy(dtype=float)
 
-    yy = y.values.astype(float)
-    xx = x.values.astype(float)
-    zz = z.values.astype(float)
-
-    nt, nlat, nlon = yy.shape
-    yy = yy.reshape(nt, -1)
-    x2 = np.broadcast_to(xx[:, None], yy.shape)
-    z2 = np.broadcast_to(zz[:, None], yy.shape)
-
-    valid = np.isfinite(yy) & np.isfinite(x2) & np.isfinite(z2)
-    n = valid.sum(axis=0).astype(float)
-
-    xsum = np.where(valid, x2, 0.0).sum(axis=0)
-    ysum = np.where(valid, yy, 0.0).sum(axis=0)
-    zsum = np.where(valid, z2, 0.0).sum(axis=0)
-
-    mx = np.divide(xsum, n, out=np.full_like(xsum, np.nan), where=n > 0)
-    my = np.divide(ysum, n, out=np.full_like(ysum, np.nan), where=n > 0)
-    mz = np.divide(zsum, n, out=np.full_like(zsum, np.nan), where=n > 0)
-
-    dx = np.where(valid, x2 - mx, 0.0)
-    dy = np.where(valid, yy - my, 0.0)
-    dz = np.where(valid, z2 - mz, 0.0)
-
-    szz = (dz * dz).sum(axis=0)
-    sxz = (dx * dz).sum(axis=0)
-    syz = (dy * dz).sum(axis=0)
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        beta_xz = sxz / szz
-        beta_yz = syz / szz
-
-    # Residualize both variables against the same-year ENSO index.
-    rx = np.where(valid, dx - beta_xz[None, :] * dz, np.nan)
-    ry = np.where(valid, dy - beta_yz[None, :] * dz, np.nan)
-
-    sxx = np.nansum(rx * rx, axis=0)
-    syy = np.nansum(ry * ry, axis=0)
-    sxy = np.nansum(rx * ry, axis=0)
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        partial_slope = sxy / sxx
-        partial_r = sxy / np.sqrt(sxx * syy)
-
-    def acf_at_lag(residual, lag):
-        # Use pairs separated by exactly `lag` calendar years.
-        pair_valid = (
-            np.isfinite(residual[:-lag])
-            & np.isfinite(residual[lag:])
-        )
-        n_pair = pair_valid.sum(axis=0)
-
-        first = np.where(pair_valid, residual[:-lag], 0.0)
-        second = np.where(pair_valid, residual[lag:], 0.0)
-
-        mean_first = np.divide(
-            first.sum(axis=0),
-            n_pair,
-            out=np.zeros(first.shape[1], dtype=float),
-            where=n_pair > 0
-        )
-        mean_second = np.divide(
-            second.sum(axis=0),
-            n_pair,
-            out=np.zeros(second.shape[1], dtype=float),
-            where=n_pair > 0
+    if len(y) <= len(features) + 1:
+        raise ValueError(
+            f"Insufficient training sample for {model_name} at {target_year}: "
+            f"N={len(y)}, predictors={len(features)}."
         )
 
-        first_centered = np.where(
-            pair_valid, residual[:-lag] - mean_first, 0.0
-        )
-        second_centered = np.where(
-            pair_valid, residual[lag:] - mean_second, 0.0
-        )
+    means = x.mean(axis=0)
+    scales = x.std(axis=0, ddof=0)
+    y_sd = float(np.std(y, ddof=0))
 
-        denominator = np.sqrt(
-            (first_centered * first_centered).sum(axis=0)
-            * (second_centered * second_centered).sum(axis=0)
-        )
-        with np.errstate(divide='ignore', invalid='ignore'):
-            rho = (
-                first_centered * second_centered
-            ).sum(axis=0) / denominator
-
-        return np.where(n_pair >= 3, rho, np.nan)
-
-    weighted_sum = np.zeros(yy.shape[1], dtype=float)
-    r1_x = np.full(yy.shape[1], np.nan)
-    r1_y = np.full(yy.shape[1], np.nan)
-
-    for lag_year in range(1, nt - 1):
-        rho_x = acf_at_lag(rx, lag_year)
-        rho_y = acf_at_lag(ry, lag_year)
-
-        if lag_year == 1:
-            r1_x, r1_y = rho_x, rho_y
-
-        usable = np.isfinite(rho_x) & np.isfinite(rho_y)
-        weight = 1.0 - lag_year / np.maximum(n, 1.0)
-        weighted_sum += np.where(
-            usable & (weight > 0),
-            weight * np.nan_to_num(rho_x * rho_y),
-            0.0
-        )
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        inverse_neff = (1.0 + 2.0 * weighted_sum) / n
-        neff = 1.0 / inverse_neff
-
-    neff = np.where(
-        (inverse_neff > 0) & np.isfinite(neff),
-        np.minimum(neff, n),
-        np.nan
+    tolerance = (
+        100 * np.finfo(float).eps
+        * np.maximum(1.0, np.max(np.abs(x), axis=0))
     )
-
-    # One control variable: df = N_eff - 1 - 2.
-    df = neff - 3.0
-
-    with np.errstate(divide='ignore', invalid='ignore'):
-        clipped_r = np.clip(partial_r, -1.0 + 1e-12, 1.0 - 1e-12)
-        t_stat = clipped_r * np.sqrt(df / (1.0 - clipped_r**2))
-        p_value = 2.0 * student_t.sf(np.abs(t_stat), df=df)
-
-    bad = (
-        (n < MIN_VALID_YEARS)
-        | (szz <= 0)
-        | (sxx <= 0)
-        | (syy <= 0)
-        | ~np.isfinite(neff)
-        | (neff <= 3.0)
-        | ~np.isfinite(partial_r)
-    )
-
-    output = {
-        'partial_slope': partial_slope,
-        'partial_r': partial_r,
-        'p': p_value,
-        'neff': neff,
-        'df': df,
-        'n': n,
-        'r1_swidi_residual': r1_x,
-        'r1_field_residual': r1_y
-    }
-
-    coords = {'lat': y.lat, 'lon': y.lon}
-    result = xr.Dataset({
-        name: xr.DataArray(
-            np.where(bad, np.nan, values).reshape(nlat, nlon),
-            dims=('lat', 'lon'),
-            coords=coords
+    if np.any(scales <= tolerance):
+        bad = [features[i] for i in np.where(scales <= tolerance)[0]]
+        raise ValueError(
+            f"Insufficient variation in predictors {bad} "
+            f"for {model_name}, target year {target_year}."
         )
-        for name, values in output.items()
-    })
 
-    result['partial_r'].attrs.update({
-        'long_name': 'Partial correlation coefficient between SWIDI and field controlling for ENSO',
-        'units': '1'
-    })
-    result['partial_slope'].attrs.update({
-        'long_name': 'Partial regression slope of field on standardized SWIDI controlling for ENSO'
-    })
-    result['p'].attrs.update({
-        'long_name': 'Two-sided pointwise p value based on effective degrees of freedom'
-    })
-    result.attrs.update({
-        'control_variable': str(z.name),
-        'number_of_control_variables': 1,
-        'degrees_of_freedom': 'N_eff - 3',
-        'partial_correlation_method': (
-            'Residualize SWIDI and the response field separately against an '
-            'intercept and the annual ENSO control index; correlate residuals.'
-        ),
-        'effective_sample_size_method': (
-            'Full weighted sum of products of residual-series autocorrelations '
-            'over calendar-year lags; N_eff capped at the number of valid triplets.'
-        ),
-        'multiple_testing': 'No spatial multiple-testing adjustment; p values are pointwise.'
-    })
-    return result
+    z = (x - means) / scales
+    z_new = (x_new - means) / scales
 
+    design = np.column_stack([np.ones(len(z)), z])
+    new_design = np.r_[1.0, z_new]
 
-def radial_wind(u, v):
-    """Project east/north winds on local outward radial bearing from fixed centre."""
-    if not u.lat.equals(v.lat) or not u.lon.equals(v.lon):
-        raise ValueError('U/V wind grids differ')
-    lat = np.deg2rad(u.lat.values)[:, None]
-    lon = np.deg2rad(u.lon.values)[None, :]
-    lat0 = np.deg2rad(RADIAL_CENTER_LAT)
-    lon0 = np.deg2rad(RADIAL_CENTER_LON)
-    dl = (lon - lon0 + np.pi) % (2*np.pi) - np.pi
-    # Local azimuth of great-circle path from centre toward each point.
-    east = np.sin(dl) * np.cos(lat)
-    north = np.cos(lat0) * np.sin(lat) - np.sin(lat0) * np.cos(lat) * np.cos(dl)
-    norm = np.hypot(east, north)
-    ue = np.divide(east, norm, out=np.full_like(east, np.nan), where=norm > 1e-12)
-    vn = np.divide(north, norm, out=np.full_like(north, np.nan), where=norm > 1e-12)
-    return u * xr.DataArray(ue, dims=['lat', 'lon'], coords={'lat': u.lat, 'lon': u.lon}) + \
-           v * xr.DataArray(vn, dims=['lat', 'lon'], coords={'lat': v.lat, 'lon': v.lon})
+    beta, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
 
-
-def base_ax(ax, title):
-    ax.set_extent(MAP_EXTENT, crs=ccrs.PlateCarree())
-    ax.add_feature(cfeature.LAND, facecolor='#e5e5e5', edgecolor='none', zorder=8)
-    ax.coastlines(linewidth=0.55, zorder=9)
-    ax.set_xticks(np.arange(30, 291, 60), crs=ccrs.PlateCarree())
-    ax.set_yticks(np.arange(-60, 31, 30), crs=ccrs.PlateCarree())
-    ax.xaxis.set_major_formatter(LongitudeFormatter())
-    ax.yaxis.set_major_formatter(LatitudeFormatter())
-    ax.tick_params(labelsize=8, direction='out')
-    ax.set_title(title, loc='left', fontsize=10)
-
-
-def stipple(ax, ds):
-    mask = xr.where(ds.p < ALPHA, 1.0, np.nan)
-    if bool(np.isfinite(mask.values).any()):
-        ax.contourf(mask.lon, mask.lat, mask, levels=[0.5, 1.5],
-                    colors='none', hatches=['..'], transform=ccrs.PlateCarree(), zorder=5)
-
-
-def plot_four(regs, filename, levels, label, vector_regs=None):
-    """Plot partial-correlation fields and, where applicable, adjusted wind vectors."""
-    fig, axes = plt.subplots(
-        2, 2, figsize=(12, 6.6), dpi=FIG_DPI,
-        subplot_kw={'projection': ccrs.PlateCarree(central_longitude=120)}
-    )
-    last = None
-    letters = {
-        'Fig4_radial_ENSO_adjusted': 'abcd',
-        'FigS5_slp_ENSO_adjusted': 'bcde',
-        'Fig4_sst_wind_ENSO_adjusted': 'efgh'
-    }[filename]
-
-    for i, (lag, ax) in enumerate(zip(LAGS, axes.flat)):
-        ds = regs[lag]
-        base_ax(ax, f'({letters[i]})  Lag {lag} months')
-
-        # Shading always represents the dimensionless partial correlation.
-        last = ax.contourf(
-            ds.lon, ds.lat, ds.partial_r,
-            levels=levels, cmap='RdBu_r', extend='both',
-            transform=ccrs.PlateCarree(), zorder=1
+    if rank < design.shape[1]:
+        raise ValueError(
+            f"Perfect or near-perfect collinearity in {model_name}, "
+            f"target year {target_year}. Features={features}"
         )
-        stipple(ax, ds)
 
-        if vector_regs is not None:
-            ureg, vreg = vector_regs[lag]
-            # Wind arrows show adjusted partial regression slopes (m s-1 per SD),
-            # not the dimensionless partial correlation coefficients.
-            uu = ureg.partial_slope.values.copy()
-            vv = vreg.partial_slope.values.copy()
+    prediction = float(new_design @ beta)
 
-            if ONLY_SIGNIFICANT_VECTORS:
-                good = (ureg.p.values < ALPHA) & (vreg.p.values < ALPHA)
-                uu[~good] = np.nan
-                vv[~good] = np.nan
+    # Convert standardized-predictor coefficients to original input units.
+    raw_slopes = beta[1:] / scales
+    raw_intercept = float(beta[0] - raw_slopes @ means)
 
-            stride = QUIVER_STRIDE
-            q = ax.quiver(
-                ureg.lon.values[::stride],
-                ureg.lat.values[::stride],
-                uu[::stride, ::stride],
-                vv[::stride, ::stride],
-                transform=ccrs.PlateCarree(),
-                color='black', width=0.002, scale=QUIVER_SCALE, zorder=6
-            )
-            ax.quiverkey(
-                q, 0.78, 1.07, QUIVER_KEY,
-                f'{QUIVER_KEY:g} m s$^{{-1}}$ / SWIDI SD',
-                coordinates='axes', labelpos='E'
+    coefficient_records = [{
+        "test_year": int(target_year),
+        "Model": model_name,
+        "Term": "Intercept",
+        "Coefficient_raw_units": raw_intercept,
+        "Coefficient_per_SD_predictor": np.nan,
+        "Fully_standardized_beta": np.nan,
+        "Training_predictor_mean": np.nan,
+        "Training_predictor_SD": np.nan,
+        "Training_response_SD": y_sd,
+        "N_train": int(len(train)),
+    }]
+
+    for j, feature in enumerate(features):
+        beta_per_sd = float(beta[j + 1])
+        fully_standardized = (
+            float(beta_per_sd / y_sd) if y_sd > 0 else np.nan
+        )
+
+        coefficient_records.append({
+            "test_year": int(target_year),
+            "Model": model_name,
+            "Term": feature,
+            "Coefficient_raw_units": float(raw_slopes[j]),
+            "Coefficient_per_SD_predictor": beta_per_sd,
+            "Fully_standardized_beta": fully_standardized,
+            "Training_predictor_mean": float(means[j]),
+            "Training_predictor_SD": float(scales[j]),
+            "Training_response_SD": y_sd,
+            "N_train": int(len(train)),
+        })
+
+    return prediction, coefficient_records
+
+
+# =============================================================================
+# 5. EXPANDING-WINDOW CONDITIONAL HINDCASTS
+# =============================================================================
+
+def expanding_hindcast(
+    data,
+    start,
+    end,
+    min_train=20,
+    train_start=None,
+):
+    if start > end:
+        raise ValueError("Validation start year must not exceed end year.")
+
+    requested_years = np.arange(start, end + 1)
+    available_years = set(data["year"].tolist())
+    absent = sorted(set(requested_years) - available_years)
+
+    if absent:
+        raise ValueError(f"Missing target years in input CSV: {absent}")
+
+    indexed = data.set_index("year")
+
+    test_rows = indexed.loc[requested_years]
+    invalid = test_rows.index[
+        ~test_rows["eligible_common"]
+    ].tolist()
+
+    if invalid:
+        raise ValueError(
+            "Validation years lack one or more required values "
+            "(CPUE, CPUE(t-1), ENSO(t), ENSO(t-1), or DSAD(t-1)): "
+            f"{invalid}. No interpolation or silent deletion is performed."
+        )
+
+    prediction_rows = []
+    coefficient_rows = []
+    training_window_rows = []
+
+    for target_year in requested_years:
+        test = indexed.loc[target_year]
+
+        eligible = (
+            data["year"].lt(target_year)
+            & data["eligible_common"]
+        )
+
+        if train_start is not None:
+            eligible &= data["year"].ge(train_start)
+
+        train = data.loc[eligible].copy()
+        train = train.sort_values("year")
+
+        if len(train) < min_train:
+            raise ValueError(
+                f"Only {len(train)} common complete-case training years "
+                f"are available for target year {target_year}; "
+                f"minimum required is {min_train}."
             )
 
-    cb = fig.colorbar(
-        last, ax=list(axes.flat), orientation='horizontal',
-        fraction=0.045, pad=0.07, aspect=35
-    )
-    cb.set_label(label)
-
-    path = OUTPUT_DIR / f'{filename}.pdf'
-    fig.savefig(path, dpi=FIG_DPI, bbox_inches='tight')
-    fig.savefig(path.with_suffix('.png'), dpi=FIG_DPI, bbox_inches='tight')
-    plt.close(fig)
-    print('Saved:', path)
-
-
-def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    swidi = read_swidi()
-    enso = read_enso()
-
-    if not np.array_equal(swidi.year.values, enso.year.values):
-        raise ValueError('SWIDI and ENSO reference-year coordinates do not match.')
-
-    print(
-        f'SWID reference window starts in month {SWID_ANCHOR_MONTH} '
-        f'of each index year.'
-    )
-    print(
-        f'ENSO control alignment: ENSO(Y + {ENSO_YEAR_OFFSET}) '
-        f'with SWIDI reference year Y.'
-    )
-    print('Reading ERA5 wind and SLP; spatially subset to analysis domain...')
-
-    u = monthly_anomaly_detrend(read_era5('u10'))
-    v = monthly_anomaly_detrend(read_era5('v10'))
-    slp = monthly_anomaly_detrend(read_era5('msl'))
-
-    print('Reading ERSST monthly files...')
-    sst = monthly_anomaly_detrend(read_ersst())
-
-    print('Reading independent 925-hPa wind fields for radial wind...')
-    u925 = monthly_anomaly_detrend(read_925_wind('u'))
-    v925 = monthly_anomaly_detrend(read_925_wind('v'))
-    radial = radial_wind(u925, v925)
-
-    fields = {
-        'radial': radial,
-        'slp': slp,
-        'sst': sst,
-        'u10': u,
-        'v10': v
-    }
-    results = {name: {} for name in fields}
-
-    # Save the exact annual index pairing used in the partial-correlation analysis.
-    alignment = pd.DataFrame({
-        'swidi_reference_year': swidi.year.values,
-        'enso_source_year': swidi.year.values + ENSO_YEAR_OFFSET,
-        'swidi_standardized': swidi.values,
-        'enso_control': enso.values
-    })
-    alignment.to_csv(
-        OUTPUT_DIR / 'SWIDI_ENSO_year_alignment.csv',
-        index=False
-    )
-
-    for lag in LAGS:
-        print(f'Processing lag = {lag} months...')
-        for name, field in fields.items():
-            annual = annual_window(field, lag)
-            result = partial_correlation_neff(swidi, enso, annual)
-
-            units = {
-                'radial': 'm s-1 (925 hPa)',
-                'slp': 'hPa',
-                'sst': 'deg C',
-                'u10': 'm s-1',
-                'v10': 'm s-1'
-            }[name]
-
-            result.attrs.update({
-                'predictor': 'Linearly detrended and standardized annual SWIDI',
-                'control_variable': (
-                    f'Annual ENSO index from source year Y + {ENSO_YEAR_OFFSET}'
-                ),
-                'lag_months': int(lag),
-                'reference_years': f'{START_YEAR}-{END_YEAR}',
-                'response_window': (
-                    f'{SWID_ANCHOR_MONTH:02d}(Y)+{lag} months through '
-                    'the following 12 consecutive months'
-                ),
-                'response_units': units,
-                'significance': (
-                    f'Pointwise two-sided t tests; df=N_eff-3 for one control '
-                    f'variable; stippling marks p < {ALPHA:g}.'
-                ),
-                'effective_sample_size': (
-                    'Full weighted sum of products of residualized SWIDI and '
-                    'response autocorrelations over calendar-year lags.'
-                ),
-                'multiple_testing': 'No spatial multiple-testing adjustment.',
-                'radial_center': (
-                    f'{RADIAL_CENTER_LON} E, {RADIAL_CENTER_LAT} '
-                    'degrees latitude'
-                ),
-                'radial_wind_level_hPa': 925 if name == 'radial' else -1
-            })
-
-            output_file = (
-                OUTPUT_DIR
-                / f'SWIDI_{name}_lag{lag:02d}_partial_correlation_ENSO_adjusted.nc'
+        if not train["year"].lt(target_year).all():
+            raise RuntimeError(
+                "Training data include the target year or a future year."
             )
-            result.to_netcdf(output_file)
-            results[name][lag] = result
-            print(f'Saved: {output_file}')
 
-    plot_four(
-        results['radial'],
-        'Fig4_radial_ENSO_adjusted',
-        PARTIAL_CORR_LEVELS,
-        'Partial correlation coefficient (r), controlling for ENSO'
-    )
-    plot_four(
-        results['slp'],
-        'FigS5_slp_ENSO_adjusted',
-        PARTIAL_CORR_LEVELS,
-        'Partial correlation coefficient (r), controlling for ENSO'
-    )
-    plot_four(
-        results['sst'],
-        'Fig4_sst_wind_ENSO_adjusted',
-        PARTIAL_CORR_LEVELS,
-        'Partial correlation coefficient (r), controlling for ENSO',
-        vector_regs={
-            lag: (results['u10'][lag], results['v10'][lag])
-            for lag in LAGS
+        row = {
+            "year": int(target_year),
+            "Observed": float(test["YFT_CPUE"]),
+            "CPUE_lag1": float(test["CPUE_lag1"]),
+            "N34_t0": float(test["N34_t0"]),
+            "N34_lag1": float(test["N34_lag1"]),
+            "DSADI_lag1": float(test["DSADI_lag1"]),
+            "train_start_year": int(train["year"].min()),
+            "train_end_year": int(train["year"].max()),
+            "N_train_common": int(len(train)),
         }
+
+        # Every model, including M0, is fitted by OLS with an intercept.
+        for model, features in MODEL_FEATURES.items():
+            prediction, records = fit_predict_ols(
+                train=train,
+                test=test,
+                features=features,
+                model_name=model,
+                target_year=target_year,
+            )
+            row[model] = prediction
+            coefficient_rows.extend(records)
+
+        training_years = train["year"].astype(int).tolist()
+        training_window_rows.append({
+            "test_year": int(target_year),
+            "train_start_year": int(train["year"].min()),
+            "train_end_year": int(train["year"].max()),
+            "N_train_common": int(len(train)),
+            "training_target_years": ",".join(map(str, training_years)),
+        })
+
+        prediction_rows.append(row)
+
+    predictions = pd.DataFrame(prediction_rows)
+
+    for model in MODELS:
+        predictions[f"{model}_error"] = (
+            predictions[model] - predictions["Observed"]
+        )
+
+    return (
+        predictions,
+        pd.DataFrame(coefficient_rows),
+        pd.DataFrame(training_window_rows),
     )
 
-    print(
-        'Finished. Partial-correlation maps, NetCDF statistics, and '
-        'index-alignment table saved in:',
-        OUTPUT_DIR
+
+# =============================================================================
+# 6. PERFORMANCE METRICS
+# =============================================================================
+
+def performance_table(predictions):
+    observed = predictions["Observed"].to_numpy(dtype=float)
+
+    m0_prediction = predictions["M0_CPUE_OLS"].to_numpy(dtype=float)
+    mse_m0 = float(np.mean((m0_prediction - observed) ** 2))
+
+    rows = []
+
+    for model in MODELS:
+        predicted = predictions[model].to_numpy(dtype=float)
+        error = predicted - observed
+        mse = float(np.mean(error ** 2))
+
+        forecast_r = np.nan
+        if (
+            len(observed) > 1
+            and np.std(observed) > 0
+            and np.std(predicted) > 0
+        ):
+            forecast_r = float(np.corrcoef(observed, predicted)[0, 1])
+
+        rows.append({
+            "Model": model,
+            "Forecasting_scheme": MODEL_LABELS[model],
+            "N_test": int(len(observed)),
+            "First_test_year": int(predictions["year"].min()),
+            "Last_test_year": int(predictions["year"].max()),
+            "Forecast_r": forecast_r,
+            "MSE": mse,
+            "RMSE": float(np.sqrt(mse)),
+            "MAE": float(np.mean(np.abs(error))),
+            "Bias_pred_minus_obs": float(np.mean(error)),
+            "MSE_skill_vs_M0": (
+                float(1 - mse / mse_m0) if mse_m0 > 0 else np.nan
+            ),
+        })
+
+    return pd.DataFrame(rows)
+
+
+# =============================================================================
+# 7. PAIRED COMPARISONS AND INDIVIDUAL-YEAR (NON-BLOCK) BOOTSTRAP
+# =============================================================================
+
+def paired_comparisons(
+    predictions,
+    reps=5000,
+    seed=20261207,
+):
+    """
+    Compare paired out-of-sample forecast errors using an individual-year
+    paired bootstrap (without blocks).
+
+    Each validation year is sampled independently with replacement.
+    The same resampled year indices are applied to the reference and
+    candidate models, preserving the pairing between their forecast errors.
+
+    Important assumptions and limitations:
+      1. This non-block procedure does not preserve serial dependence between
+         adjacent validation years. Its interpretation therefore relies on
+         annual paired losses being approximately independent.
+      2. Forecast models are not refitted in bootstrap replicates. The
+         intervals are conditional on the already-generated hindcasts and
+         do not include training-stage parameter-estimation uncertainty.
+    """
+    if reps < 0 or (0 < reps < 200):
+        raise ValueError("BOOTSTRAP_REPS must be 0 or at least 200.")
+
+    n = len(predictions)
+    years = predictions["year"].to_numpy(dtype=int)
+
+    if reps == 0:
+        status = "disabled"
+        indices = None
+    elif n < 8:
+        status = "skipped_fewer_than_8_years"
+        indices = None
+    elif len(np.unique(years)) != n:
+        status = "skipped_duplicate_validation_years"
+        indices = None
+    else:
+        status = "paired_individual_year_non_block_bootstrap_conditional"
+        rng = np.random.default_rng(seed)
+        # Resample individual years with replacement. The same indices are
+        # used for both models to preserve paired forecast-error comparisons.
+        indices = rng.integers(0, n, size=(reps, n))
+
+    observed = predictions["Observed"].to_numpy(dtype=float)
+    rows = []
+
+    for reference, candidate, purpose in PAIRED_COMPARISONS:
+        err_ref = predictions[reference].to_numpy(dtype=float) - observed
+        err_candidate = predictions[candidate].to_numpy(dtype=float) - observed
+
+        loss_ref = err_ref ** 2
+        loss_candidate = err_candidate ** 2
+
+        mse_ref = float(loss_ref.mean())
+        mse_candidate = float(loss_candidate.mean())
+        rmse_ref = float(np.sqrt(mse_ref))
+        rmse_candidate = float(np.sqrt(mse_candidate))
+
+        mae_ref = float(np.mean(np.abs(err_ref)))
+        mae_candidate = float(np.mean(np.abs(err_candidate)))
+
+        # Lag-1 autocorrelation of the paired squared-loss difference is
+        # reported as a diagnostic for the independence assumption. It is
+        # descriptive only and is not used to alter the bootstrap procedure.
+        loss_difference = loss_ref - loss_candidate
+        if (
+            len(loss_difference) > 2
+            and np.std(loss_difference[:-1]) > 0
+            and np.std(loss_difference[1:]) > 0
+        ):
+            lag1_acf_loss_difference = float(
+                np.corrcoef(
+                    loss_difference[:-1],
+                    loss_difference[1:],
+                )[0, 1]
+            )
+        else:
+            lag1_acf_loss_difference = np.nan
+
+        row = {
+            "Comparison": purpose,
+            "Reference": reference,
+            "Candidate": candidate,
+            "N_test": int(n),
+            "RMSE_reference": rmse_ref,
+            "RMSE_candidate": rmse_candidate,
+            "Delta_RMSE_ref_minus_candidate": rmse_ref - rmse_candidate,
+            "RMSE_reduction_percent": (
+                100 * (1 - rmse_candidate / rmse_ref)
+                if rmse_ref > 0 else np.nan
+            ),
+            "MAE_reference": mae_ref,
+            "MAE_candidate": mae_candidate,
+            "Delta_MAE_ref_minus_candidate": mae_ref - mae_candidate,
+            "Delta_RMSE_CI95_low": np.nan,
+            "Delta_RMSE_CI95_high": np.nan,
+            "Delta_MSE": mse_ref - mse_candidate,
+            "Delta_MSE_CI95_low": np.nan,
+            "Delta_MSE_CI95_high": np.nan,
+            "Bootstrap_prob_candidate_lower_RMSE": np.nan,
+            "Lag1_ACF_paired_squared_loss_difference": lag1_acf_loss_difference,
+            "CI_status": status,
+            "Bootstrap_method": "Paired individual-year bootstrap; no blocks",
+            "Bootstrap_reps_used": int(reps if indices is not None else 0),
+        }
+
+        if indices is not None:
+            mse_ref_boot = loss_ref[indices].mean(axis=1)
+            mse_candidate_boot = loss_candidate[indices].mean(axis=1)
+
+            delta_rmse_boot = (
+                np.sqrt(mse_ref_boot) - np.sqrt(mse_candidate_boot)
+            )
+            delta_mse_boot = mse_ref_boot - mse_candidate_boot
+
+            ci_rmse = np.quantile(delta_rmse_boot, [0.025, 0.975])
+            ci_mse = np.quantile(delta_mse_boot, [0.025, 0.975])
+
+            row["Delta_RMSE_CI95_low"] = float(ci_rmse[0])
+            row["Delta_RMSE_CI95_high"] = float(ci_rmse[1])
+            row["Delta_MSE_CI95_low"] = float(ci_mse[0])
+            row["Delta_MSE_CI95_high"] = float(ci_mse[1])
+            row["Bootstrap_prob_candidate_lower_RMSE"] = float(
+                np.mean(delta_rmse_boot > 0)
+            )
+
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+# =============================================================================
+# 8. TABLE FORMATTING
+# =============================================================================
+
+def paper_table(performance):
+    return performance[
+        [
+            "Forecasting_scheme",
+            "Forecast_r",
+            "RMSE",
+            "MAE",
+            "MSE_skill_vs_M0",
+        ]
+    ].rename(columns={
+        "Forecasting_scheme": "Forecasting scheme",
+        "Forecast_r": "Forecast correlation",
+        "MSE_skill_vs_M0": "MSE skill vs M0",
+    })
+
+
+def table_to_markdown(table):
+    lines = [
+        "| Forecasting scheme | Forecast correlation | RMSE | MAE | MSE skill vs M0 |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+
+    for row in table.itertuples(index=False, name=None):
+        scheme, corr, rmse, mae, skill = row
+        vals = [
+            f"{v:.4f}" if pd.notna(v) else "—"
+            for v in (corr, rmse, mae, skill)
+        ]
+        lines.append("| " + " | ".join([scheme, *vals]) + " |")
+
+    return "\n".join(lines) + "\n"
+
+
+# =============================================================================
+# 9. FIGURES
+# =============================================================================
+
+def set_plot_style():
+    """Consistent, clean, publication-style plotting defaults."""
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.serif": ["Times New Roman", "DejaVu Serif"],
+        "font.size": 10,
+        "axes.labelsize": 10,
+        "axes.titlesize": 12,
+        "axes.titleweight": "bold",
+        "axes.linewidth": 0.9,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.unicode_minus": False,
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
+        "legend.fontsize": 8,
+        "legend.frameon": False,
+        "figure.facecolor": "white",
+        "axes.facecolor": "white",
+        "savefig.facecolor": "white",
+        "savefig.dpi": FIGURE_DPI,
+        "pdf.fonttype": 42,
+        "ps.fonttype": 42,
+        "lines.solid_capstyle": "round",
+    })
+
+
+def save_figure(fig, outdir, stem):
+    """Save PNG at 500 dpi and also export a vector PDF."""
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    if SAVE_PNG:
+        path = outdir / f"{stem}.png"
+        fig.savefig(
+            path,
+            dpi=FIGURE_DPI,
+            bbox_inches="tight",
+            facecolor="white",
+            edgecolor="none",
+        )
+        print(f"[Figure saved, {FIGURE_DPI} dpi] {path}")
+
+    if SAVE_PDF:
+        path = outdir / f"{stem}.pdf"
+        fig.savefig(
+            path,
+            bbox_inches="tight",
+            facecolor="white",
+            edgecolor="none",
+        )
+        print(f"[Vector PDF saved] {path}")
+
+
+def primary_dsad_comparisons(comparisons):
+    """
+    Return the seven prespecified DSAD-increment comparisons in the requested
+    order: single-predictor, two-predictor, and three-predictor baselines.
+    """
+    primary_names = [
+        # Single predictor + DSAD(t-1)
+        "Added_DSAD_beyond_ENSO_t0_alone",       # ENSO(t) + DSAD(t-1)
+        "Added_DSAD_beyond_ENSO_t1_alone",       # ENSO(t-1) + DSAD(t-1)
+        "Added_DSAD_beyond_M0_CPUE_OLS",         # CPUE(t-1) + DSAD(t-1)
+
+        # Two predictors + DSAD(t-1)
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1",     # ENSO(t) + ENSO(t-1) + DSAD(t-1)
+        "Added_DSAD_beyond_ENSO_t0_CPUE",        # ENSO(t) + CPUE(t-1) + DSAD(t-1)
+        "Added_DSAD_beyond_A2_ENSO_t1",          # ENSO(t-1) + CPUE(t-1) + DSAD(t-1)
+
+        # Three predictors + DSAD(t-1)
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1_CPUE",
+    ]
+    result = comparisons[
+        comparisons["Comparison"].isin(primary_names)
+    ].copy()
+    order = {name: i for i, name in enumerate(primary_names)}
+    result["_order"] = result["Comparison"].map(order)
+    return result.sort_values("_order").drop(columns="_order")
+
+
+def draw_rmse_delta_figure(performance, comparisons, outdir, window_label):
+    """Create one figure with RMSE for all 15 schemes and seven DSAD increments."""
+    set_plot_style()
+    perf = (
+        performance.set_index("Model")
+        .loc[BAR_MODEL_ORDER]
+        .reset_index()
     )
+    comp = primary_dsad_comparisons(comparisons)
+
+    comparison_labels = {
+        "Added_DSAD_beyond_M0_CPUE_OLS":
+            "CPUE(t−1) (OLS) → + DSAD(t−1)",
+        "Added_DSAD_beyond_A2_ENSO_t1":
+            "ENSO(t−1) + CPUE(t−1) → + DSAD(t−1)",
+        "Added_DSAD_beyond_ENSO_t1_alone":
+            "ENSO(t−1) → + DSAD(t−1)",
+        "Added_DSAD_beyond_ENSO_t0_alone":
+            "ENSO(t) → + DSAD(t−1)",
+        "Added_DSAD_beyond_ENSO_t0_CPUE":
+            "ENSO(t) + CPUE(t−1) → + DSAD(t−1)",
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1":
+            "ENSO(t) + ENSO(t−1) → + DSAD(t−1)",
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1_CPUE":
+            "ENSO(t) + ENSO(t−1) + CPUE(t−1) → + DSAD(t−1)",
+    }
+
+    comparison_to_candidate = {
+        "Added_DSAD_beyond_M0_CPUE_OLS": "M1_CPUE_DSAD",
+        "Added_DSAD_beyond_A2_ENSO_t1": "A2_CPUE_ENSO_t1_DSAD",
+        "Added_DSAD_beyond_ENSO_t1_alone": "ENSO_t1_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_alone": "ENSO_t0_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_CPUE": "ENSO_t0_CPUE_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1": "ENSO_t0_ENSO_t1_DSAD",
+        "Added_DSAD_beyond_ENSO_t0_ENSO_t1_CPUE":
+            "ENSO_t0_ENSO_t1_CPUE_DSAD",
+    }
+
+    fig, (ax_rmse, ax_delta) = plt.subplots(
+        1, 2,
+        figsize=(21.0, 9.0),
+        gridspec_kw={"width_ratios": [1.22, 1.18]},
+    )
+
+    # Panel (a): out-of-sample RMSE across all 15 schemes.
+    y_rmse = np.arange(len(perf))
+    rmse_colors = [MODEL_COLORS[m] for m in perf["Model"]]
+    bars = ax_rmse.barh(
+        y_rmse,
+        perf["RMSE"].to_numpy(float),
+        color=rmse_colors,
+        height=0.68,
+        edgecolor="white",
+        linewidth=0.7,
+    )
+    ax_rmse.set_yticks(
+        y_rmse,
+        [BAR_LABELS[m] for m in perf["Model"]],
+    )
+    ax_rmse.invert_yaxis()
+    ax_rmse.tick_params(axis="y", labelsize=7.3)
+    ax_rmse.set_xlabel("RMSE (lower is better)")
+    ax_rmse.set_title("(a) Out-of-sample RMSE", loc="left", pad=10)
+    ax_rmse.grid(axis="x", color="#E5E9EC", linewidth=0.8)
+    ax_rmse.set_axisbelow(True)
+    ax_rmse.bar_label(bars, fmt="%.3f", padding=3, fontsize=7.2)
+    ax_rmse.margins(x=0.16)
+
+    # Panel (b): DSAD additions ordered from single- to three-predictor baselines.
+    y_delta = np.arange(len(comp))[::-1]
+    delta = comp["Delta_RMSE_ref_minus_candidate"].to_numpy(float)
+    low = comp["Delta_RMSE_CI95_low"].to_numpy(float)
+    high = comp["Delta_RMSE_CI95_high"].to_numpy(float)
+
+    ax_delta.axvline(
+        0, color="#30383D", linewidth=1.0, linestyle="--", zorder=1
+    )
+
+    for i, yi in enumerate(y_delta):
+        comparison_name = comp.iloc[i]["Comparison"]
+        candidate_model = comparison_to_candidate.get(comparison_name)
+        point_color = MODEL_COLORS.get(candidate_model, "#6B6B6B")
+
+        if np.isfinite(low[i]) and np.isfinite(high[i]):
+            ax_delta.hlines(
+                yi, low[i], high[i],
+                color=point_color, linewidth=2.5, zorder=2, alpha=0.9,
+            )
+            ax_delta.plot(
+                [low[i], high[i]], [yi, yi], "|",
+                color=point_color, markersize=10, markeredgewidth=1.4,
+            )
+
+        ax_delta.scatter(
+            delta[i], yi, s=78, color=point_color,
+            edgecolor="white", linewidth=0.9, zorder=3,
+        )
+
+        ci_text = (
+            f"95% CI [{low[i]:.3f}, {high[i]:.3f}]"
+            if np.isfinite(low[i]) and np.isfinite(high[i])
+            else "95% CI unavailable"
+        )
+        ax_delta.annotate(
+            f"{delta[i]:+.3f}  ({ci_text})",
+            (delta[i], yi),
+            xytext=(6, 8),
+            textcoords="offset points",
+            fontsize=7.0,
+            color="#343A40",
+        )
+
+    ax_delta.set_yticks(
+        y_delta,
+        [comparison_labels.get(x, x) for x in comp["Comparison"]],
+    )
+    ax_delta.tick_params(axis="y", labelsize=7.5)
+    ax_delta.set_xlabel(
+        "ΔRMSE = RMSE(reference model) − RMSE(DSAD-added model)"
+    )
+    ax_delta.set_title(
+        "(b) Incremental contribution of DSAD(t−1)",
+        loc="left",
+        pad=10,
+    )
+    ax_delta.grid(axis="x", color="#E5E9EC", linewidth=0.8)
+    ax_delta.set_axisbelow(True)
+    ax_delta.margins(x=0.25, y=0.48)
+
+    fig.text(
+        0.58, 0.025,
+        "95% paired individual-year bootstrap CI; no temporal blocks. "
+        "Positive ΔRMSE indicates lower error after adding DSAD.",
+        fontsize=7.2,
+        color="#4F565B",
+        ha="left",
+    )
+
+    fig.suptitle(
+        f"Out-of-sample conditional hindcast performance ({window_label})",
+        fontsize=12,
+        fontweight="bold",
+        y=0.99,
+    )
+    fig.subplots_adjust(
+        left=0.24, right=0.99, top=0.94, bottom=0.14, wspace=0.58,
+    )
+
+    save_figure(
+        fig, outdir,
+        f"03_RMSE_and_Delta_RMSE_combined_{window_label}",
+    )
+    return fig
+
+def make_window_figures(predictions, performance, comparisons, outdir, window_label):
+    """Generate only the combined RMSE and Delta-RMSE figure.
+
+    The two annual line plots (observed versus hindcast series, and annual
+    forecast errors) are intentionally omitted. All hindcast calculations,
+    performance metrics, paired comparisons, and tabular exports are retained.
+    """
+    draw_rmse_delta_figure(
+        performance=performance,
+        comparisons=comparisons,
+        outdir=outdir,
+        window_label=window_label,
+    )
+
+
+# =============================================================================
+# 10. CONSOLE REPORTS
+# =============================================================================
+
+def print_model_performance(window_label, predictions, performance):
+    print_section(f"FORECAST PERFORMANCE: {window_label}")
+
+    print(f"Validation years: {predictions['year'].min()}-{predictions['year'].max()}")
+    print(f"Number of verification years: {len(predictions)}")
+    print(
+        "M0 is an OLS-calibrated CPUE(t-1) model: "
+        "CPUE(t) = intercept + beta1*CPUE(t-1) + error."
+    )
+
+    display = performance[
+        [
+            "Model",
+            "Forecast_r",
+            "RMSE",
+            "MAE",
+            "Bias_pred_minus_obs",
+            "MSE_skill_vs_M0",
+        ]
+    ].copy()
+
+    print_dataframe(
+        "All fifteen models: forecast correlation, RMSE, MAE, bias, and MSE skill vs M0",
+        display,
+    )
+
+    print("\nRankings:")
+    for metric in ["RMSE", "MAE"]:
+        ranking = performance.sort_values(metric)[
+            ["Model", metric]
+        ].reset_index(drop=True)
+        ranking.insert(0, "Rank", np.arange(1, len(ranking) + 1))
+        print_dataframe(f"Ranking by {metric} (lower is better)", ranking)
+
+
+def print_full_predictions(window_label, predictions):
+    if not PRINT_ALL_PREDICTIONS:
+        return
+
+    print_section(f"ALL YEAR-BY-YEAR PREDICTIONS: {window_label}")
+
+    columns = [
+        "year",
+        "Observed",
+        "CPUE_lag1",
+        "N34_t0",
+        "N34_lag1",
+        "DSADI_lag1",
+        *MODELS,
+    ]
+    print_dataframe("Observed values, predictors, and all model hindcasts",
+                    predictions[columns])
+
+    error_columns = [
+        "year",
+        *[f"{m}_error" for m in MODELS],
+    ]
+    print_dataframe("Year-by-year forecast errors (prediction - observation)",
+                    predictions[error_columns])
+
+
+def print_full_coefficients(window_label, coefficients):
+    if not PRINT_ALL_COEFFICIENTS:
+        return
+
+    print_section(f"ALL EXPANDING-WINDOW OLS COEFFICIENTS: {window_label}")
+
+    print(
+        "Coefficient_raw_units: coefficient in original predictor units.\n"
+        "Coefficient_per_SD_predictor: change in predicted CPUE for a 1-SD "
+        "increase in that predictor, using the training-window SD.\n"
+        "Fully_standardized_beta: predictor and response both standardized.\n"
+        "Intercept is reported in original units."
+    )
+
+    print_dataframe(
+        "Fold-wise intercepts and predictor coefficients",
+        coefficients.sort_values(["test_year", "Model", "Term"]),
+    )
+
+
+def print_training_windows(window_label, training_windows):
+    if not PRINT_ALL_TRAINING_WINDOWS:
+        return
+
+    print_section(f"EXPANDING TRAINING WINDOWS: {window_label}")
+
+    display = training_windows.drop(columns=["training_target_years"]).copy()
+    print_dataframe("Training period and sample size at each forecast origin", display)
+
+    print("\nExact training target years used at each forecast origin:")
+    for row in training_windows.itertuples(index=False):
+        print(
+            f"  Target {row.test_year}: N={row.N_train_common}; "
+            f"training years={row.training_target_years}"
+        )
+
+
+def print_all_comparisons(window_label, comparisons):
+    print_section(f"ALL PAIRED MODEL COMPARISONS: {window_label}")
+
+    print(
+        "Delta_RMSE = RMSE(reference) - RMSE(candidate).\n"
+        "Positive Delta_RMSE means the candidate model has lower RMSE.\n"
+        "Negative Delta_RMSE means the candidate model has higher RMSE.\n"
+        "Bootstrap resamples individual years with replacement (no blocks); "
+        "temporal autocorrelation is not preserved.\n"
+        "Lag-1 ACF of paired squared-loss differences is reported as a "
+        "diagnostic of the independence assumption."
+    )
+
+    if PRINT_ALL_PAIRED_COMPARISONS:
+        print_dataframe("All paired comparisons and bootstrap intervals", comparisons)
+
+    key = comparisons[
+        comparisons["Comparison"].isin([
+            "Added_DSAD_beyond_M0_CPUE_OLS",
+            "Added_DSAD_beyond_A2_ENSO_t1",
+            "Added_DSAD_beyond_ENSO_t1_alone",
+            "Added_DSAD_beyond_ENSO_t0_alone",
+            "Added_DSAD_beyond_ENSO_t0_CPUE",
+            "Added_DSAD_beyond_ENSO_t0_ENSO_t1",
+            "Added_DSAD_beyond_ENSO_t0_ENSO_t1_CPUE",
+        ])
+    ]
+
+    print_dataframe("Seven primary tests of incremental DSAD prediction skill", key)
+
+
+# =============================================================================
+# 11. RUN THE CONFIGURED VALIDATION WINDOW(S)
+# =============================================================================
+
+def _run_analysis(input_csv=INPUT_CSV, output_dir=OUTPUT_DIR):
+    input_csv = Path(input_csv)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    raw = read_input(input_csv)
+    data = prepare_data(raw)
+
+    print_input_diagnostics(data, input_csv)
+
+    all_predictions = []
+    all_performance = []
+    all_comparisons = []
+    all_coefficients = []
+    all_training_windows = []
+
+    for start, end in VALIDATION_WINDOWS:
+        window_label = f"{start}_{end}"
+        window_dir = output_dir / window_label
+        window_dir.mkdir(parents=True, exist_ok=True)
+
+        print_section(f"START VALIDATION WINDOW {window_label}")
+
+        predictions, coefficients, training_windows = expanding_hindcast(
+            data=data,
+            start=start,
+            end=end,
+            min_train=MIN_TRAIN_ROWS,
+            train_start=TRAIN_START_YEAR,
+        )
+
+        performance = performance_table(predictions)
+
+        comparisons = paired_comparisons(
+            predictions=predictions,
+            reps=BOOTSTRAP_REPS,
+            seed=RANDOM_SEED + start,
+        )
+
+        # Add validation-window identifier.
+        predictions.insert(0, "Validation_window", window_label)
+        performance.insert(0, "Validation_window", window_label)
+        comparisons.insert(0, "Validation_window", window_label)
+        coefficients.insert(0, "Validation_window", window_label)
+        training_windows.insert(0, "Validation_window", window_label)
+
+        # Print complete results directly to Python console.
+        print_model_performance(window_label, predictions, performance)
+        print_full_predictions(window_label, predictions)
+        print_full_coefficients(window_label, coefficients)
+        print_training_windows(window_label, training_windows)
+        print_all_comparisons(window_label, comparisons)
+
+        # Save detailed window-specific outputs.
+        predictions.to_csv(
+            window_dir / "out_of_sample_predictions.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        performance.to_csv(
+            window_dir / "forecast_performance.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        comparisons.to_csv(
+            window_dir / "paired_model_comparisons.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        coefficients.to_csv(
+            window_dir / "fold_coefficients.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        training_windows.to_csv(
+            window_dir / "training_windows.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        paper_table(performance).to_csv(
+            window_dir / "paper_performance_table.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        (window_dir / "paper_performance_table.md").write_text(
+            table_to_markdown(paper_table(performance)),
+            encoding="utf-8",
+        )
+
+        # Only the combined RMSE and Delta-RMSE figure is generated.
+        if MAKE_FIGURES:
+            make_window_figures(
+                predictions=predictions,
+                performance=performance,
+                comparisons=comparisons,
+                outdir=window_dir,
+                window_label=window_label,
+            )
+
+        all_predictions.append(predictions)
+        all_performance.append(performance)
+        all_comparisons.append(comparisons)
+        all_coefficients.append(coefficients)
+        all_training_windows.append(training_windows)
+
+    # Combine results across all configured validation windows.
+    combined_predictions = pd.concat(all_predictions, ignore_index=True)
+    combined_performance = pd.concat(all_performance, ignore_index=True)
+    combined_comparisons = pd.concat(all_comparisons, ignore_index=True)
+    combined_coefficients = pd.concat(all_coefficients, ignore_index=True)
+    combined_training_windows = pd.concat(all_training_windows, ignore_index=True)
+
+    validation_label = "_and_".join(
+        f"{start}_{end}" for start, end in VALIDATION_WINDOWS
+    )
+
+    combined_predictions.to_csv(
+        output_dir / f"{validation_label}_predictions.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+    combined_performance.to_csv(
+        output_dir / f"{validation_label}_performance.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+    combined_comparisons.to_csv(
+        output_dir / f"{validation_label}_paired_comparisons.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+    combined_coefficients.to_csv(
+        output_dir / f"{validation_label}_coefficients.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+    combined_training_windows.to_csv(
+        output_dir / f"{validation_label}_training_windows.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+
+    # Final console summary for the single validation window.
+    print_section(f"FINAL RESULTS: VALIDATION WINDOW(S) {validation_label}")
+
+    print_dataframe(
+        f"Forecast performance for {validation_label}",
+        combined_performance[
+            [
+                "Validation_window",
+                "Model",
+                "N_test",
+                "Forecast_r",
+                "RMSE",
+                "MAE",
+                "Bias_pred_minus_obs",
+                "MSE_skill_vs_M0",
+            ]
+        ],
+    )
+
+    print_dataframe(
+        f"Paired model comparisons for {validation_label}",
+        combined_comparisons,
+    )
+
+    print_dataframe(
+        f"Fold-wise OLS coefficients for {validation_label}",
+        combined_coefficients.sort_values(
+            ["test_year", "Model", "Term"]
+        ),
+    )
+
+    print_dataframe(
+        f"Training-window information for {validation_label}",
+        combined_training_windows.drop(columns=["training_target_years"]),
+    )
+
+    settings = {
+        "input_csv": str(input_csv),
+        "output_dir": str(output_dir),
+        "validation_windows": [list(x) for x in VALIDATION_WINDOWS],
+        "training_method": "expanding window; training target year < test year",
+        "train_start_year": TRAIN_START_YEAR,
+        "minimum_training_rows": MIN_TRAIN_ROWS,
+        "common_complete_case_training": True,
+        "M0_definition": "CPUE(t) = b0 + b1*CPUE(t-1) + error",
+        "M1_definition": (
+            "CPUE(t) = b0 + b1*CPUE(t-1) + b2*DSAD(t-1) + error"
+        ),
+        "all_CPUE_lag_models_use_OLS_intercept": True,
+        "direct_persistence_forecast_used": False,
+        "input_alignment": {
+            "YFT_CPUE": "year t",
+            "N34_t0": "Niño 3.4 at t (contemporaneous conditional hindcast predictor)",
+            "N34_lag1": "Niño 3.4 at t-1",
+            "DSADI_lag1": "DSAD at t-1",
+            "CPUE_lag1": "YFT CPUE at previous calendar year",
+        },
+        "common_complete_case_columns": ALL_REQUIRED_COLUMNS,
+        "ENSO_t0_interpretation": (
+            "Models using ENSO(t) are contemporaneous conditional hindcasts, "
+            "not forecasts available before target year t."
+        ),
+        "models": MODEL_FEATURES,
+        "paired_comparisons": PAIRED_COMPARISONS,
+        "bootstrap_reps": BOOTSTRAP_REPS,
+        "bootstrap_method": "paired individual-year non-block bootstrap",
+        "bootstrap_note": (
+            "Approximate conditional paired-error intervals. Individual "
+            "validation years are sampled independently with replacement, "
+            "using identical indices for both models. This does not preserve "
+            "temporal autocorrelation and relies on approximate independence "
+            "of annual paired losses. Models are not refitted within bootstrap "
+            "samples, so training-stage parameter-estimation uncertainty is "
+            "not included."
+        ),
+        "validation_window_note": (
+            "Validation windows are specified in VALIDATION_WINDOWS."
+        ),
+        "preprocessing_note": PREPROCESSING_NOTE,
+        "random_seed_base": RANDOM_SEED,
+    }
+
+    with open(output_dir / "settings.json", "w", encoding="utf-8") as f:
+        json.dump(settings, f, ensure_ascii=False, indent=2)
+
+    print_section("OUTPUT FILES")
+    print(f"Output directory: {output_dir.resolve()}")
+    print(f"Summary files for validation window(s) {validation_label}:")
+    for filename in [
+        f"{validation_label}_predictions.csv",
+        f"{validation_label}_performance.csv",
+        f"{validation_label}_paired_comparisons.csv",
+        f"{validation_label}_coefficients.csv",
+        f"{validation_label}_training_windows.csv",
+        "settings.json",
+    ]:
+        print(f"  {output_dir / filename}")
+
+    print("\nDetailed files in each validation-window subfolder include:")
+    print("  out_of_sample_predictions.csv")
+    print("  forecast_performance.csv")
+    print("  paired_model_comparisons.csv")
+    print("  fold_coefficients.csv")
+    print("  training_windows.csv")
+    print("  paper_performance_table.csv / .md")
+    if MAKE_FIGURES:
+        print("  combined RMSE and Delta-RMSE figure in PNG and PDF formats")
+
+    print_section("ANALYSIS FINISHED")
+
+    if MAKE_FIGURES and SHOW_FIGURES:
+        print(
+            "Displaying all generated figures. Close the figure windows "
+            "to finish the script."
+        )
+        plt.show()
+
+    return {
+        "data": data,
+        "predictions": combined_predictions,
+        "performance": combined_performance,
+        "comparisons": combined_comparisons,
+        "coefficients": combined_coefficients,
+        "training_windows": combined_training_windows,
+        "output_dir": output_dir,
+    }
+
+
+# =============================================================================
+# 12. LOGGING: MIRROR ALL CONSOLE OUTPUT TO A TXT FILE
+# =============================================================================
+
+class TeeStream:
+    """Write text simultaneously to the console and a UTF-8 log file."""
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, message):
+        for stream in self.streams:
+            stream.write(message)
+            stream.flush()
+
+    def flush(self):
+        for stream in self.streams:
+            stream.flush()
+
+    def isatty(self):
+        return any(
+            getattr(stream, "isatty", lambda: False)()
+            for stream in self.streams
+        )
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+
+def main(input_csv=INPUT_CSV, output_dir=OUTPUT_DIR):
+    """Run the analysis and save all console output and errors to a TXT file."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    log_path = output_dir / LOG_FILENAME
+
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+
+    with open(log_path, "w", encoding="utf-8-sig", buffering=1) as log_file:
+        sys.stdout = TeeStream(original_stdout, log_file)
+        sys.stderr = TeeStream(original_stderr, log_file)
+
+        try:
+            print("=" * 100)
+            print("DSAD-YFT CPUE EXPANDING-WINDOW HINDCAST ANALYSIS")
+            print("Models: original seven schemes plus eight ENSO(t)-based schemes")
+            print("ENSO(t) models are contemporaneous conditional hindcasts")
+            print("Bootstrap: paired individual-year resampling (no blocks)")
+            print(f"Full console log: {log_path.resolve()}")
+            print(f"Figure resolution: {FIGURE_DPI} dpi")
+            print("All stdout and stderr messages are mirrored to this TXT file.")
+            print("=" * 100)
+
+            result = _run_analysis(input_csv=input_csv, output_dir=output_dir)
+
+            print("\n" + "=" * 100)
+            print("FULL ANALYSIS LOG COMPLETED")
+            print(f"TXT log saved to: {log_path.resolve()}")
+            print("=" * 100)
+            return result
+
+        except Exception:
+            print("\n[ERROR] Analysis terminated. Full traceback follows:")
+            traceback.print_exc()
+            print(f"\nPartial log retained at: {log_path.resolve()}")
+            raise
+
+        finally:
+            sys.stdout = original_stdout
+            sys.stderr = original_stderr
+
+
+if __name__ == "__main__":
+    RESULTS = main()
 
 
 if __name__ == '__main__':
