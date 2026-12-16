@@ -9,8 +9,7 @@ Default relationships:
     3. SWIDI(t-1) versus YFT CPUE(t)
 
 The supplied time series are used directly, without additional detrending,
-standardization or low-pass filtering. P-values and Fisher z confidence
-intervals are not adjusted for temporal autocorrelation. Overlapping
+standardization or low-pass filtering. Overlapping
 moving windows are not statistically independent.
 
 Input: CSV or Excel file with one annual observation per row.
