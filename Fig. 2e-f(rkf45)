@@ -1,0 +1,1311 @@
+# -*- coding: utf-8 -*-
+"""
+rkf45.py, from https://github.com/yinan-codes/Rossby-wave-ray-tracing
+
+Vectorized adaptive Runge-Kutta integration module.
+
+This module implements an adaptive explicit Runge-Kutta method of
+Dormand-Prince order 5(4) for systems containing multiple independent
+trajectories.
+
+The state array has the shape:
+
+    (n_variables, n_trajectories)
+
+Each trajectory is integrated independently and may have its own
+adaptive step size.
+
+Main components
+---------------
+OdeSolver
+    Base class for ordinary differential equation solvers.
+
+RungeKutta
+    Base class for explicit Runge-Kutta methods.
+
+RK45
+    Dormand-Prince embedded Runge-Kutta method of order 5(4).
+
+rk45_simple_adaptive
+    Integrate trajectories using adaptive time stepping.
+
+rk45_simple_current
+    Integrate trajectories and return solutions at prescribed times.
+
+simple_rk4
+    Fixed-step fourth-order Runge-Kutta integration.
+
+Notes
+-----
+The implementation is intended for vectorized systems in which the
+right-hand-side function accepts a state array with shape
+(n_variables, n_trajectories).
+
+For multiple trajectories, the time argument passed to the right-hand
+side function is an array with shape (n_trajectories,).
+The function must support this vectorized calling convention.
+
+References
+----------
+Dormand, J. R., and Prince, P. J. (1980).
+A family of embedded Runge-Kutta formulae.
+Journal of Computational and Applied Mathematics, 6(1), 19-26.
+
+Shampine, L. F. (1986).
+Some practical Runge-Kutta formulas.
+Mathematics of Computation, 46(173), 135-150.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+# ============================================================================
+# 1. Input validation and numerical utilities
+# ============================================================================
+
+def validate_first_step(first_step, t0, t_bound):
+    """
+    Validate the initial integration step.
+
+    Parameters
+    ----------
+    first_step : float or ndarray
+        Initial step size. A scalar or one value per trajectory.
+    t0 : float
+        Initial integration time.
+    t_bound : float
+        Final integration time.
+
+    Returns
+    -------
+    ndarray
+        Validated positive step sizes.
+    """
+    first_step = np.asarray(first_step, dtype=np.float64)
+    interval = abs(t_bound - t0)
+
+    if np.any(~np.isfinite(first_step)):
+        raise ValueError("Initial step sizes must be finite.")
+
+    if np.any(first_step <= 0):
+        raise ValueError("Initial step sizes must be positive.")
+
+    if interval <= 0:
+        raise ValueError("The integration interval must be positive.")
+
+    return np.minimum(first_step, interval)
+
+
+def validate_max_step(max_step):
+    """Validate the maximum permitted integration step."""
+    max_step = float(max_step)
+
+    if not np.isfinite(max_step) and max_step != np.inf:
+        raise ValueError("max_step must be a positive finite value or inf.")
+
+    if max_step <= 0:
+        raise ValueError("max_step must be positive.")
+
+    return max_step
+
+
+def validate_tol(rtol, atol, dtype=np.float64):
+    """
+    Validate relative and absolute error tolerances.
+
+    Parameters
+    ----------
+    rtol : float or ndarray
+        Relative tolerance.
+    atol : float or ndarray
+        Absolute tolerance.
+    dtype : data type
+        Floating-point precision used in the integration.
+
+    Returns
+    -------
+    tuple
+        Validated relative and absolute tolerances.
+    """
+    dtype = np.dtype(dtype)
+
+    if dtype.kind != "f":
+        raise TypeError("The calculation data type must be floating-point.")
+
+    eps = np.finfo(dtype).eps
+
+    rtol = np.asarray(rtol, dtype=dtype)
+    atol = np.asarray(atol, dtype=dtype)
+
+    if np.any(~np.isfinite(rtol)) or np.any(rtol < 0):
+        raise ValueError("rtol must contain finite non-negative values.")
+
+    if np.any(~np.isfinite(atol)) or np.any(atol <= 0):
+        raise ValueError("atol must contain finite positive values.")
+
+    rtol = np.maximum(rtol, 100.0 * eps)
+
+    return rtol, atol
+
+
+def norm(x, axis=0):
+    """
+    Calculate the root-mean-square norm along a specified axis.
+
+    Parameters
+    ----------
+    x : ndarray
+        Input array.
+    axis : int
+        Axis along which the norm is calculated.
+
+    Returns
+    -------
+    ndarray
+        Root-mean-square norm.
+    """
+    x = np.asarray(x)
+
+    if x.shape[axis] == 0:
+        raise ValueError("Cannot calculate the norm of an empty array.")
+
+    return np.sqrt(np.mean(np.abs(x) ** 2, axis=axis))
+
+
+# ============================================================================
+# 2. Initial step-size selection
+# ============================================================================
+
+def select_initial_step(
+    fun,
+    t0,
+    y0,
+    f0,
+    direction,
+    order,
+    rtol,
+    atol
+):
+    """
+    Estimate an appropriate initial integration step.
+
+    The procedure follows the empirical initial-step selection
+    strategy described by Hairer et al.
+
+    Parameters
+    ----------
+    fun : callable
+        Right-hand-side function.
+    t0 : ndarray
+        Initial time for each trajectory.
+    y0 : ndarray
+        Initial state, shape (n_variables, n_trajectories).
+    f0 : ndarray
+        Initial derivative.
+    direction : float
+        Integration direction.
+    order : int
+        Error-estimator order.
+    rtol, atol : float or ndarray
+        Relative and absolute error tolerances.
+
+    Returns
+    -------
+    ndarray
+        Suggested initial step sizes.
+    """
+    scale = atol + np.abs(y0) * rtol
+
+    d0 = norm(y0 / scale, axis=0)
+    d1 = norm(f0 / scale, axis=0)
+
+    h0 = np.full_like(d0, 1.0e-6, dtype=np.float64)
+
+    valid = (d0 >= 1.0e-5) & (d1 >= 1.0e-5)
+    h0[valid] = 0.01 * d0[valid] / d1[valid]
+
+    y1 = y0 + direction * h0[None, :] * f0
+
+    f1 = fun(
+        t0 + direction * h0,
+        y1
+    )
+
+    d2 = norm((f1 - f0) / scale, axis=0) / h0
+
+    denominator = np.maximum(d1, d2)
+
+    h1 = np.full_like(h0, 1.0e-6)
+
+    valid = denominator > 1.0e-15
+
+    h1[valid] = (
+        0.01 / denominator[valid]
+    ) ** (1.0 / (order + 1))
+
+    h1 = np.maximum(h1, np.maximum(1.0e-6, h0 * 1.0e-3))
+
+    return np.minimum(100.0 * h0, h1)
+
+
+# ============================================================================
+# 3. Base ODE solver
+# ============================================================================
+
+class OdeSolver:
+    """
+    Base class for ordinary differential equation solvers.
+
+    The solver supports multiple independent trajectories.
+
+    Parameters
+    ----------
+    fun : callable
+        Right-hand-side function with calling signature fun(t, y).
+
+        For multiple trajectories:
+            t : ndarray, shape (n_trajectories,)
+            y : ndarray, shape (n_variables, n_trajectories)
+
+        The returned derivative must have the same shape as y.
+
+    t0 : float
+        Initial integration time.
+
+    y0 : ndarray
+        Initial state, shape (n_variables, n_trajectories).
+
+    t_bound : float
+        Integration boundary.
+
+    Attributes
+    ----------
+    t : ndarray
+        Current integration time for each trajectory.
+
+    y : ndarray
+        Current state.
+
+    status : str
+        Solver status: 'running', 'finished', or 'failed'.
+
+    nfev : int
+        Number of right-hand-side evaluations.
+    """
+
+    TOO_SMALL_STEP = (
+        "Required step size is smaller than the minimum permitted value."
+    )
+
+    def __init__(self, fun, t0, y0, t_bound):
+
+        self._fun = fun
+
+        self.y = np.asarray(y0)
+
+        if self.y.ndim == 1:
+            self.y = self.y[:, None]
+
+        if self.y.ndim != 2:
+            raise ValueError(
+                "y0 must have shape (n_variables, n_trajectories)."
+            )
+
+        if self.y.shape[1] == 0:
+            raise ValueError("At least one trajectory is required.")
+
+        self.t_bound = float(t_bound)
+
+        self.t = np.full(
+            self.y.shape[1],
+            float(t0),
+            dtype=np.float64
+        )
+
+        self.t_old = None
+
+        self.direction = (
+            np.sign(self.t_bound - float(t0))
+            if self.t_bound != float(t0)
+            else 1.0
+        )
+
+        self.n = self.y.shape[0]
+
+        self.status = "running"
+
+        self.nfev = 0
+        self.njev = 0
+        self.nlu = 0
+
+    def fun(self, t, y):
+        """Evaluate the right-hand-side function and count evaluations."""
+        self.nfev += 1
+        return np.asarray(self._fun(t, y))
+
+    def fun_single(self, t, y):
+        """Evaluate the right-hand-side function without counting calls."""
+        return np.asarray(self._fun(t, y))
+
+    def fun_vectorized(self, t, y):
+        """Evaluate the vectorized right-hand-side function."""
+        return self.fun_single(t, y)
+
+    @property
+    def step_size(self):
+        """Return the absolute size of the last successful step."""
+        if self.t_old is None:
+            return None
+
+        return np.abs(self.t - self.t_old)
+
+    def step(self):
+        """Advance the solution by one adaptive integration step."""
+
+        if self.status != "running":
+            raise RuntimeError(
+                "Cannot advance a solver that is not running."
+            )
+
+        if self.n == 0 or np.all(self.t == self.t_bound):
+            self.t_old = self.t.copy()
+            self.t[:] = self.t_bound
+            self.status = "finished"
+            return None
+
+        previous_t = self.t.copy()
+
+        success, message = self._step_impl()
+
+        if not success:
+            self.status = "failed"
+            return message
+
+        self.t_old = previous_t
+
+        if np.all(
+            self.direction * (self.t - self.t_bound) >= 0
+        ):
+            self.status = "finished"
+
+        return None
+
+    def _step_impl(self):
+        raise NotImplementedError
+
+
+# ============================================================================
+# 4. Runge-Kutta integration
+# ============================================================================
+
+def rk_step(fun, t, y, f, h, A, B, C, K):
+    """
+    Perform one explicit Runge-Kutta integration step.
+
+    Parameters
+    ----------
+    fun : callable
+        Right-hand-side function.
+    t : ndarray
+        Current time for each trajectory.
+    y : ndarray
+        Current state.
+    f : ndarray
+        Current derivative.
+    h : ndarray
+        Signed integration step for each trajectory.
+    A, B, C : ndarray
+        Runge-Kutta coefficients.
+    K : ndarray
+        Storage array for intermediate derivatives.
+
+    Returns
+    -------
+    tuple
+        Updated state and derivative.
+    """
+    K[0] = f
+
+    for stage, (a, c) in enumerate(
+        zip(A[1:], C[1:]),
+        start=1
+    ):
+        dy = np.einsum(
+            "snf,s->nf",
+            K[:stage],
+            a[:stage]
+        )
+
+        y_stage = y + h[None, :] * dy
+
+        K[stage] = fun(
+            t + c * h,
+            y_stage
+        )
+
+    y_new = y + h[None, :] * np.einsum(
+        "snf,s->nf",
+        K[:-1],
+        B
+    )
+
+    f_new = fun(
+        t + h,
+        y_new
+    )
+
+    K[-1] = f_new
+
+    return y_new, f_new
+
+
+class RungeKutta(OdeSolver):
+    """
+    Base class for explicit Runge-Kutta methods.
+    """
+
+    C = None
+    A = None
+    B = None
+    E = None
+
+    order = None
+    error_estimator_order = None
+    n_stages = None
+
+    def __init__(
+        self,
+        fun,
+        t0,
+        y0,
+        t_bound,
+        max_step=np.inf,
+        rtol=1.0e-3,
+        atol=1.0e-6,
+        first_step=None,
+        all_dtype="float64",
+        Global_Minstep=0.001
+    ):
+
+        super().__init__(fun, t0, y0, t_bound)
+
+        self.y = self.y.astype(all_dtype, copy=False)
+
+        self.max_step = validate_max_step(max_step)
+
+        self.rtol, self.atol = validate_tol(
+            rtol,
+            atol,
+            dtype=all_dtype
+        )
+
+        if np.any(~np.isfinite(self.y)):
+            raise ValueError(
+                "Initial states must contain finite values."
+            )
+
+        if self.t_bound == self.t[0]:
+            self.h_abs = np.zeros(self.y.shape[1])
+        elif first_step is None:
+            self.f = self.fun(self.t, self.y)
+
+            self.h_abs = select_initial_step(
+                self.fun,
+                self.t,
+                self.y,
+                self.f,
+                self.direction,
+                self.error_estimator_order,
+                self.rtol,
+                self.atol
+            )
+        else:
+            first_step = validate_first_step(
+                first_step,
+                t0,
+                t_bound
+            )
+
+            self.h_abs = np.broadcast_to(
+                first_step,
+                (self.y.shape[1],)
+            ).astype(np.float64, copy=True)
+
+            self.f = self.fun(self.t, self.y)
+
+        self.K = np.empty(
+            (
+                self.n_stages + 1,
+                self.n,
+                self.y.shape[1]
+            ),
+            dtype=self.y.dtype
+        )
+
+        self.error_exponent = (
+            -1.0 / (self.error_estimator_order + 1)
+        )
+
+        self.y_old = None
+        self.h_previous = None
+
+        if Global_Minstep <= 0:
+            raise ValueError("Global_Minstep must be positive.")
+
+        self.Global_Minstep = float(Global_Minstep)
+
+        self.SAFETY = 0.9
+        self.MIN_FACTOR = 0.2
+        self.MAX_FACTOR = 10.0
+
+    def _estimate_error(self, K, h):
+        """Estimate the local integration error."""
+        return h[None, :] * np.einsum(
+            "snf,s->nf",
+            K,
+            self.E
+        )
+
+    def _estimate_error_norm(self, K, h, scale):
+        """Calculate the normalized error for each trajectory."""
+        return norm(
+            self._estimate_error(K, h) / scale,
+            axis=0
+        )
+
+    def _step_impl(self):
+        """
+        Perform one adaptive integration step.
+
+        Each trajectory is controlled independently. A step is accepted
+        when its normalized error is smaller than one.
+        """
+        n_trajectories = self.y.shape[1]
+
+        t = self.t.copy()
+        y = self.y.copy()
+
+        h_abs = np.minimum(
+            self.h_abs,
+            self.max_step
+        )
+
+        y_mean = np.mean(y, axis=0)
+
+        inactive = ~np.isfinite(y_mean)
+
+        inactive |= (t == self.t_bound)
+
+        t_new = t.copy()
+        y_new = y.copy()
+        f_new = np.zeros_like(y)
+
+        if inactive.any():
+            t_new[inactive] = self.t_bound
+
+        active = ~inactive
+
+        if not active.any():
+            self.t = t_new
+            self.y = y_new
+            return True, None
+
+        accepted = np.zeros(n_trajectories, dtype=bool)
+        accepted[inactive] = True
+
+        rejected = np.zeros(n_trajectories, dtype=bool)
+
+        h_previous = np.zeros(n_trajectories)
+
+        while not np.all(accepted):
+
+            indices = np.where(~accepted)[0]
+
+            t_current = t[indices]
+            y_current = y[:, indices]
+
+            remaining = np.abs(
+                self.t_bound - t_current
+            )
+
+            current_h = np.minimum(
+                h_abs[indices],
+                remaining
+            )
+
+            current_h = np.minimum(
+                current_h,
+                self.max_step
+            )
+
+            minimum_step = np.maximum(
+                self.Global_Minstep,
+                np.abs(
+                    np.nextafter(
+                        t_current,
+                        self.direction * np.inf
+                    ) - t_current
+                )
+            )
+
+            too_small = (
+                (current_h < minimum_step)
+                & (remaining > minimum_step)
+            )
+
+            if np.any(too_small):
+                return False, self.TOO_SMALL_STEP
+
+            current_h = np.maximum(
+                current_h,
+                np.minimum(remaining, minimum_step)
+            )
+
+            h = self.direction * current_h
+
+            t_candidate = t_current + h
+
+            reaches_bound = (
+                self.direction *
+                (t_candidate - self.t_bound) > 0
+            )
+
+            t_candidate[reaches_bound] = self.t_bound
+
+            h = t_candidate - t_current
+
+            current_h = np.abs(h)
+
+            K_current = np.empty(
+                (
+                    self.n_stages + 1,
+                    self.n,
+                    len(indices)
+                ),
+                dtype=self.y.dtype
+            )
+
+            f_current = self.fun(
+                t_current,
+                y_current
+            )
+
+            y_candidate, f_candidate = rk_step(
+                self.fun,
+                t_current,
+                y_current,
+                f_current,
+                h,
+                self.A,
+                self.B,
+                self.C,
+                K_current
+            )
+
+            scale = (
+                self.atol
+                + np.maximum(
+                    np.abs(y_current),
+                    np.abs(y_candidate)
+                ) * self.rtol
+            )
+
+            error_norm = self._estimate_error_norm(
+                K_current,
+                h,
+                scale
+            )
+
+            if np.any(~np.isfinite(error_norm)):
+                return False, (
+                    "Non-finite integration error encountered."
+                )
+
+            accepted_now = error_norm < 1.0
+
+            factor = np.full_like(
+                error_norm,
+                self.MAX_FACTOR
+            )
+
+            nonzero = error_norm > 0
+
+            factor[nonzero] = (
+                self.SAFETY
+                * error_norm[nonzero] ** self.error_exponent
+            )
+
+            factor = np.clip(
+                factor,
+                self.MIN_FACTOR,
+                self.MAX_FACTOR
+            )
+
+            previously_rejected = rejected[indices]
+
+            factor[
+                previously_rejected & accepted_now
+            ] = np.minimum(
+                1.0,
+                factor[
+                    previously_rejected & accepted_now
+                ]
+            )
+
+            h_abs[indices[accepted_now]] = (
+                current_h[accepted_now]
+                * factor[accepted_now]
+            )
+
+            rejected_now = ~accepted_now
+
+            h_abs[indices[rejected_now]] = (
+                current_h[rejected_now]
+                * factor[rejected_now]
+            )
+
+            accepted_indices = indices[accepted_now]
+
+            if accepted_indices.size > 0:
+
+                accepted[accepted_indices] = True
+
+                t_new[accepted_indices] = (
+                    t_candidate[accepted_now]
+                )
+
+                y_new[:, accepted_indices] = (
+                    y_candidate[:, accepted_now]
+                )
+
+                f_new[:, accepted_indices] = (
+                    f_candidate[:, accepted_now]
+                )
+
+                h_previous[accepted_indices] = (
+                    h[accepted_now]
+                )
+
+            rejected[indices[rejected_now]] = True
+
+        self.t = t_new
+        self.y = y_new
+        self.h_abs = h_abs
+
+        self.h_previous = h_previous
+        self.y_old = y
+
+        self.f = f_new
+
+        return True, None
+
+
+# ============================================================================
+# 5. Dormand-Prince RK45 method
+# ============================================================================
+
+class RK45(RungeKutta):
+    """
+    Explicit Dormand-Prince Runge-Kutta method of order 5(4).
+
+    The fifth-order solution is used for time advancement, while the
+    embedded fourth-order solution provides the local error estimate.
+
+    Parameters
+    ----------
+    fun : callable
+        Vectorized right-hand-side function.
+
+    t0 : float
+        Initial integration time.
+
+    y0 : ndarray
+        Initial state with shape (n_variables, n_trajectories).
+
+    t_bound : float
+        Integration boundary.
+
+    max_step : float, optional
+        Maximum integration step.
+
+    rtol, atol : float or ndarray, optional
+        Relative and absolute error tolerances.
+
+    first_step : float or ndarray, optional
+        Initial integration step.
+
+    all_dtype : str, optional
+        Floating-point calculation precision.
+
+    Global_Minstep : float, optional
+        Minimum permitted integration step.
+    """
+
+    order = 5
+    error_estimator_order = 4
+    n_stages = 6
+
+    C = np.array([
+        0.0,
+        1.0 / 5.0,
+        3.0 / 10.0,
+        4.0 / 5.0,
+        8.0 / 9.0,
+        1.0
+    ])
+
+    A = np.array([
+        [0, 0, 0, 0, 0],
+        [1 / 5, 0, 0, 0, 0],
+        [3 / 40, 9 / 40, 0, 0, 0],
+        [44 / 45, -56 / 15, 32 / 9, 0, 0],
+        [
+            19372 / 6561,
+            -25360 / 2187,
+            64448 / 6561,
+            -212 / 729,
+            0
+        ],
+        [
+            9017 / 3168,
+            -355 / 33,
+            46732 / 5247,
+            49 / 176,
+            -5103 / 18656
+        ]
+    ], dtype=np.float64)
+
+    B = np.array([
+        35 / 384,
+        0,
+        500 / 1113,
+        125 / 192,
+        -2187 / 6784,
+        11 / 84
+    ], dtype=np.float64)
+
+    E = np.array([
+        -71 / 57600,
+        0,
+        71 / 16695,
+        -71 / 1920,
+        17253 / 339200,
+        -22 / 525,
+        1 / 40
+    ], dtype=np.float64)
+
+
+# ============================================================================
+# 6. Adaptive integration interfaces
+# ============================================================================
+
+def rk45_simple_adaptive(
+    fun,
+    t_span,
+    y0,
+    rtol=1.0e-3,
+    atol=1.0e-6,
+    all_dtype="float64",
+    first_step=None,
+    max_step=np.inf,
+    Global_Minstep=0.001
+):
+    """
+    Integrate a system using adaptive RK45 time stepping.
+
+    Parameters
+    ----------
+    fun : callable
+        Vectorized right-hand-side function.
+
+    t_span : tuple
+        Initial and final integration times.
+
+    y0 : ndarray
+        Initial state, shape (n_variables, n_trajectories).
+
+    rtol, atol : float or ndarray
+        Relative and absolute tolerances.
+
+    all_dtype : str
+        Calculation precision.
+
+    first_step : float or ndarray, optional
+        Initial step size.
+
+    max_step : float
+        Maximum step size.
+
+    Global_Minstep : float
+        Minimum permitted step size.
+
+    Returns
+    -------
+    ts : ndarray
+        Integration times, shape (n_steps, n_trajectories).
+
+    ys : ndarray
+        Integration states, shape
+        (n_steps, n_variables, n_trajectories).
+
+    h_abs : ndarray
+        Final suggested step sizes.
+    """
+    t0, t_bound = map(float, t_span)
+
+    y0 = np.asarray(y0, dtype=all_dtype)
+
+    if y0.ndim == 1:
+        y0 = y0[:, None]
+
+    solver = RK45(
+        fun,
+        t0,
+        y0,
+        t_bound,
+        rtol=rtol,
+        atol=atol,
+        first_step=first_step,
+        max_step=max_step,
+        all_dtype=all_dtype,
+        Global_Minstep=Global_Minstep
+    )
+
+    ts = [solver.t.copy()]
+    ys = [solver.y.copy()]
+
+    while solver.status == "running":
+
+        message = solver.step()
+
+        if solver.status == "failed":
+            raise RuntimeError(
+                f"RK45 integration failed: {message}"
+            )
+
+        ts.append(solver.t.copy())
+        ys.append(solver.y.copy())
+
+    return (
+        np.asarray(ts),
+        np.asarray(ys),
+        solver.h_abs.copy()
+    )
+
+
+def rk45_simple_current(
+    fun,
+    t_span,
+    y0,
+    rtol=1.0e-3,
+    atol=1.0e-6,
+    all_dtype="float64",
+    first_step=None,
+    t_eval=None,
+    max_step=np.inf,
+    Global_Minstep=0.001
+):
+    """
+    Integrate trajectories and return states at prescribed times.
+
+    Parameters
+    ----------
+    fun : callable
+        Vectorized right-hand-side function.
+
+    t_span : tuple
+        Initial and final integration times.
+
+    y0 : ndarray
+        Initial state, shape (n_variables, n_trajectories).
+
+    rtol, atol : float or ndarray
+        Relative and absolute error tolerances.
+
+    all_dtype : str
+        Calculation precision.
+
+    first_step : float or ndarray, optional
+        Initial step size.
+
+    t_eval : ndarray, optional
+        Requested output times. If omitted, only the initial and
+        final times are returned.
+
+    max_step : float
+        Maximum integration step.
+
+    Global_Minstep : float
+        Minimum permitted integration step.
+
+    Returns
+    -------
+    ts : ndarray
+        Requested output times.
+
+    ys : ndarray
+        Solutions at requested times.
+        Shape: (n_output_times, n_variables, n_trajectories).
+    """
+    t0, t_bound = map(float, t_span)
+
+    y0 = np.asarray(y0, dtype=all_dtype)
+
+    if y0.ndim == 1:
+        y0 = y0[:, None]
+
+    if t_eval is None:
+        t_eval = np.array(
+            [t0, t_bound],
+            dtype=all_dtype
+        )
+    else:
+        t_eval = np.asarray(
+            t_eval,
+            dtype=all_dtype
+        )
+
+    if t_eval.ndim != 1 or t_eval.size == 0:
+        raise ValueError("t_eval must be a non-empty one-dimensional array.")
+
+    direction = np.sign(t_bound - t0)
+
+    if direction == 0:
+        if not np.all(t_eval == t0):
+            raise ValueError(
+                "All output times must equal t0 for a zero-length interval."
+            )
+    else:
+        if np.any(direction * (t_eval - t0) < 0):
+            raise ValueError(
+                "t_eval contains values before the initial time."
+            )
+
+        if np.any(direction * (t_eval - t_bound) > 0):
+            raise ValueError(
+                "t_eval contains values outside the integration interval."
+            )
+
+        if np.any(direction * np.diff(t_eval) <= 0):
+            raise ValueError(
+                "t_eval must be strictly monotonic."
+            )
+
+    if not np.isclose(t_eval[0], t0):
+        raise ValueError(
+            "The first value of t_eval must equal the initial time."
+        )
+
+    solver = RK45(
+        fun,
+        t0,
+        y0,
+        t_bound,
+        rtol=rtol,
+        atol=atol,
+        first_step=first_step,
+        max_step=max_step,
+        all_dtype=all_dtype,
+        Global_Minstep=Global_Minstep
+    )
+
+    ys = np.full(
+        (
+            len(t_eval),
+            y0.shape[0],
+            y0.shape[1]
+        ),
+        np.nan,
+        dtype=all_dtype
+    )
+
+    ys[0] = y0
+
+    for i in range(1, len(t_eval)):
+
+        solver.t_bound = float(t_eval[i])
+        solver.status = "running"
+
+        while solver.status == "running":
+
+            message = solver.step()
+
+            if solver.status == "failed":
+                raise RuntimeError(
+                    f"RK45 integration failed at output index {i}: "
+                    f"{message}"
+                )
+
+        ys[i] = solver.y
+
+    return t_eval, ys
+
+
+# ============================================================================
+# 7. Fixed-step fourth-order Runge-Kutta method
+# ============================================================================
+
+def simple_rk4(
+    fun,
+    t0,
+    y0,
+    t_bound,
+    dt,
+    all_dtype="float64"
+):
+    """
+    Integrate a system using the classical fourth-order Runge-Kutta method.
+
+    Parameters
+    ----------
+    fun : callable
+        Vectorized right-hand-side function.
+
+    t0 : float
+        Initial integration time.
+
+    y0 : ndarray
+        Initial state, shape (n_variables, n_trajectories).
+
+    t_bound : float
+        Final integration time.
+
+    dt : float
+        Nominal fixed integration step.
+
+    all_dtype : str
+        Calculation precision.
+
+    Returns
+    -------
+    ys : ndarray
+        Integrated states.
+
+    ts : ndarray
+        Integration times.
+    """
+    t0 = float(t0)
+    t_bound = float(t_bound)
+    dt = float(dt)
+
+    if dt <= 0:
+        raise ValueError("dt must be positive.")
+
+    if t_bound < t0:
+        raise ValueError(
+            "This fixed-step implementation requires t_bound >= t0."
+        )
+
+    y0 = np.asarray(y0, dtype=all_dtype)
+
+    if y0.ndim == 1:
+        y0 = y0[:, None]
+
+    if y0.ndim != 2:
+        raise ValueError(
+            "y0 must have shape (n_variables, n_trajectories)."
+        )
+
+    n_steps = int(np.ceil((t_bound - t0) / dt))
+
+    ts = np.linspace(
+        t0,
+        t_bound,
+        n_steps + 1,
+        dtype=all_dtype
+    )
+
+    ys = np.empty(
+        (n_steps + 1,) + y0.shape,
+        dtype=all_dtype
+    )
+
+    ys[0] = y0
+
+    for i in range(n_steps):
+
+        t = ts[i]
+        h = ts[i + 1] - ts[i]
+
+        y = ys[i]
+
+        k1 = fun(t, y)
+
+        k2 = fun(
+            t + 0.5 * h,
+            y + 0.5 * h * k1
+        )
+
+        k3 = fun(
+            t + 0.5 * h,
+            y + 0.5 * h * k2
+        )
+
+        k4 = fun(
+            t + h,
+            y + h * k3
+        )
+
+        ys[i + 1] = y + (
+            h / 6.0
+        ) * (
+            k1 + 2.0 * k2 + 2.0 * k3 + k4
+        )
+
+    return ys, ts
+
+
+# ============================================================================
+# 8. Numerical verification
+# ============================================================================
+
+def _test_exponential_growth():
+    """
+    Verify RK45 against an analytical solution.
+
+    The test equation is:
+
+        dy/dt = 0.1 * y
+
+    with the analytical solution:
+
+        y(t) = y(0) * exp(0.1 * t)
+    """
+    def rhs(t, y):
+        return 0.1 * y
+
+    t_eval = np.linspace(0.0, 40.0, 401)
+
+    initial_state = np.array([
+        [10.0, 20.0]
+    ])
+
+    ts, ys = rk45_simple_current(
+        rhs,
+        (0.0, 40.0),
+        initial_state,
+        t_eval=t_eval,
+        rtol=1.0e-8,
+        atol=1.0e-10
+    )
+
+    analytical = (
+        initial_state[None, :, :]
+        * np.exp(0.1 * ts[:, None, None])
+    )
+
+    maximum_error = np.max(
+        np.abs(ys - analytical)
+    )
+
+    print("Exponential-growth test")
+    print(f"Maximum absolute error: {maximum_error:.6e}")
+
+    return maximum_error
+
+
+if __name__ == "__main__":
+
+    _test_exponential_growth()
