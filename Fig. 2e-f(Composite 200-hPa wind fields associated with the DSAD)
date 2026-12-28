@@ -1,0 +1,769 @@
+# -*- coding: utf-8 -*-
+"""
+Composite ERA5 200-hPa wind fields associated with the DSAD.
+
+Description
+-----------
+This script constructs composite 200-hPa wind fields for selected
+DSAD-related years using monthly ERA5 reanalysis data.
+
+Processing steps
+----------------
+1. Read monthly mean 200-hPa zonal and meridional wind fields.
+2. Extract the specified analysis period (1969-2020).
+3. Calculate annual-mean wind fields.
+4. Select the target years.
+5. Calculate the equal-weight composite.
+6. Check and add a cyclic longitude point when necessary.
+7. Save the composite fields in NetCDF format.
+
+Input data
+----------
+A NetCDF file containing:
+    - u: zonal wind component
+    - v: meridional wind component
+    - longitude: longitude coordinate
+    - latitude: latitude coordinate
+    - time or valid_time: monthly time coordinate
+
+Output data
+-----------
+A NetCDF file containing:
+    - u(lat, lon): composite zonal wind
+    - v(lat, lon): composite meridional wind
+    - lat: latitude coordinate
+    - lon: longitude coordinate
+
+Requirements
+------------
+numpy
+pandas
+xarray
+netCDF4
+
+Notes
+-----
+1. Specify the actual target years before running the script.
+2. The script checks the monthly time series for completeness.
+3. The cyclic longitude point is added only if it is absent.
+4. Missing values are ignored when calculating temporal means.
+"""
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+import netCDF4 as nc
+
+
+# ============================================================
+# 1. User-defined settings
+# ============================================================
+
+# Input and output file paths
+input_file = r'PATH_TO_INPUT_ERA5_WIND_FILE.nc'
+output_file = r'PATH_TO_OUTPUT_COMPOSITE_WIND_FILE.nc'
+
+# Analysis period
+start_year = 1969
+end_year = 2020
+
+# Target years for the DSAD negative-phase composite.
+# Replace the empty list with the actual target years.
+# Example: target_years = [1972, 1981, 1988, ...]
+target_years = []
+
+# Input variable names
+u_variable = 'u'
+v_variable = 'v'
+
+# Coordinate names
+longitude_name = 'longitude'
+latitude_name = 'latitude'
+
+# NetCDF output settings
+compression_level = 4
+fill_value = np.float64(9.969209968386869e36)
+
+
+# ============================================================
+# 2. Utility functions
+# ============================================================
+
+def validate_target_years(years, first_year, last_year):
+    """
+    Validate the user-defined target years.
+
+    Parameters
+    ----------
+    years : list
+        Selected composite years.
+    first_year, last_year : int
+        Available analysis period.
+
+    Returns
+    -------
+    list
+        Validated target years.
+    """
+
+    if not years:
+        raise ValueError(
+            'The target_years list is empty. '
+            'Please specify the target years before running the script.'
+        )
+
+    if len(years) != len(set(years)):
+        raise ValueError(
+            'Duplicate years were found in target_years.'
+        )
+
+    invalid_years = [
+        year for year in years
+        if not first_year <= year <= last_year
+    ]
+
+    if invalid_years:
+        raise ValueError(
+            f'The following target years are outside the analysis '
+            f'period: {invalid_years}'
+        )
+
+    return sorted(years)
+
+
+def validate_time_axis(time_values, first_year, last_year):
+    """
+    Check whether the input contains a complete monthly time series.
+
+    The expected time axis includes one record per month from January
+    of the first year to December of the last year.
+    """
+
+    time_index = pd.DatetimeIndex(
+        pd.to_datetime(time_values)
+    )
+
+    expected_time = pd.date_range(
+        start=f'{first_year}-01-01',
+        end=f'{last_year}-12-01',
+        freq='MS'
+    )
+
+    if time_index.has_duplicates:
+        raise ValueError(
+            'Duplicate timestamps were found in the input data.'
+        )
+
+    if not time_index.equals(expected_time):
+
+        missing_times = expected_time.difference(time_index)
+        unexpected_times = time_index.difference(expected_time)
+
+        raise ValueError(
+            'The input time coordinate is incomplete or inconsistent.\n'
+            f'Missing timestamps: {missing_times[:10].tolist()}\n'
+            f'Unexpected timestamps: {unexpected_times[:10].tolist()}'
+        )
+
+
+def select_expver(dataset):
+    """
+    Select the ERA5 expver stream when the expver dimension is present.
+
+    expver=1 is preferred. If only one expver value is available,
+    that value is selected. Multiple values without expver=1 require
+    explicit inspection and are not selected automatically.
+    """
+
+    if 'expver' not in dataset.dims:
+        return dataset
+
+    expver_values = np.asarray(
+        dataset['expver'].values
+    )
+
+    if np.any(expver_values == 1):
+        dataset = dataset.sel(expver=1)
+
+    elif expver_values.size == 1:
+        dataset = dataset.isel(expver=0)
+
+    else:
+        raise ValueError(
+            'Multiple expver values were found, but expver=1 '
+            f'is unavailable: {expver_values.tolist()}. '
+            'Please inspect the ERA5 expver dimension.'
+        )
+
+    return dataset
+
+
+def validate_wind_fields(u_wind, v_wind, lat, lon):
+    """
+    Validate the dimensions and coordinates of the wind fields.
+    """
+
+    expected_dimensions = (
+        'time', 'latitude', 'longitude'
+    )
+
+    u_wind = u_wind.transpose(*expected_dimensions)
+    v_wind = v_wind.transpose(*expected_dimensions)
+
+    if u_wind.shape != v_wind.shape:
+        raise ValueError(
+            'The dimensions of the u- and v-wind fields are inconsistent.'
+        )
+
+    expected_shape = (
+        u_wind.shape[0],
+        lat.size,
+        lon.size
+    )
+
+    if u_wind.shape != expected_shape:
+        raise ValueError(
+            f'Wind field dimensions {u_wind.shape} do not match '
+            f'the expected dimensions {expected_shape}.'
+        )
+
+    if not np.all(np.diff(lon) > 0):
+        raise ValueError(
+            'Longitude must be strictly increasing.'
+        )
+
+    if not np.all(np.diff(lat) < 0):
+        raise ValueError(
+            'Latitude must be strictly decreasing.'
+        )
+
+    return u_wind, v_wind
+
+
+def add_cyclic_longitude(u_field, v_field, longitude):
+    """
+    Add a cyclic longitude point if it is not already present.
+
+    For a global regularly spaced grid:
+        0-359.75 degrees (1440 points):
+            Add 360 degrees.
+
+        0-360 degrees (1441 points):
+            No additional point is required.
+
+    The first longitude column is duplicated at the cyclic endpoint.
+    Regional grids are not modified.
+    """
+
+    longitude = np.asarray(
+        longitude, dtype=np.float64
+    )
+
+    if longitude.ndim != 1 or longitude.size < 2:
+        raise ValueError(
+            'Longitude must be a one-dimensional coordinate '
+            'containing at least two points.'
+        )
+
+    longitude_difference = np.diff(longitude)
+
+    if np.any(longitude_difference <= 0):
+        raise ValueError(
+            'Longitude must be strictly increasing.'
+        )
+
+    grid_spacing = np.median(
+        longitude_difference
+    )
+
+    if not np.allclose(
+        longitude_difference,
+        grid_spacing,
+        rtol=1e-5,
+        atol=1e-8
+    ):
+        raise ValueError(
+            'Longitude is not regularly spaced. '
+            'Cyclic extension cannot be performed safely.'
+        )
+
+    longitude_span = longitude[-1] - longitude[0]
+
+    # Case 1: The global endpoint is already present.
+    if np.isclose(
+        longitude_span, 360.0,
+        rtol=0.0, atol=1e-5
+    ):
+
+        print(
+            'The longitude coordinate already includes '
+            'the cyclic endpoint. No extension is required.'
+        )
+
+        return u_field, v_field, longitude
+
+    # Case 2: The global endpoint is absent.
+    elif np.isclose(
+        longitude_span + grid_spacing,
+        360.0,
+        rtol=0.0, atol=1e-5
+    ):
+
+        cyclic_longitude = (
+            longitude[0] + 360.0
+        )
+
+        u_field = np.concatenate(
+            (
+                u_field,
+                u_field[:, 0:1]
+            ),
+            axis=1
+        )
+
+        v_field = np.concatenate(
+            (
+                v_field,
+                v_field[:, 0:1]
+            ),
+            axis=1
+        )
+
+        longitude = np.concatenate(
+            (
+                longitude,
+                [cyclic_longitude]
+            )
+        )
+
+        print(
+            f'Cyclic longitude point added at '
+            f'{cyclic_longitude:.2f} degrees.'
+        )
+
+    else:
+        print(
+            'The longitude coordinate does not represent '
+            'a complete global grid. No cyclic extension was applied.'
+        )
+
+    # Verify the cyclic extension when a global grid is detected.
+    if np.isclose(
+        longitude[-1] - longitude[0],
+        360.0,
+        rtol=0.0,
+        atol=1e-5
+    ):
+
+        if not np.allclose(
+            u_field[:, 0],
+            u_field[:, -1],
+            equal_nan=True
+        ):
+            raise ValueError(
+                'Cyclic extension of the zonal wind field failed.'
+            )
+
+        if not np.allclose(
+            v_field[:, 0],
+            v_field[:, -1],
+            equal_nan=True
+        ):
+            raise ValueError(
+                'Cyclic extension of the meridional wind field failed.'
+            )
+
+    return u_field, v_field, longitude
+
+
+# ============================================================
+# 3. Read ERA5 200-hPa wind fields
+# ============================================================
+
+with xr.open_dataset(input_file) as ds:
+
+    # Identify the time dimension.
+    if 'valid_time' in ds.dims:
+        time_dim = 'valid_time'
+
+    elif 'time' in ds.dims:
+        time_dim = 'time'
+
+    else:
+        raise KeyError(
+            'Neither valid_time nor time was found in the dataset.'
+        )
+
+    # Check coordinate availability.
+    required_coordinates = [
+        longitude_name,
+        latitude_name
+    ]
+
+    for coordinate in required_coordinates:
+        if coordinate not in ds:
+            raise KeyError(
+                f'Required coordinate {coordinate} was not found.'
+            )
+
+    # Select the analysis period.
+    ds_period = ds.sel(
+        {
+            time_dim: slice(
+                f'{start_year}-01-01',
+                f'{end_year}-12-31'
+            )
+        }
+    )
+
+    # Select the appropriate ERA5 expver stream.
+    ds_period = select_expver(ds_period)
+
+    # Check the availability of wind variables.
+    for variable in [u_variable, v_variable]:
+        if variable not in ds_period.data_vars:
+            raise KeyError(
+                f'Variable {variable} was not found in the dataset.'
+            )
+
+    # Read coordinates.
+    lon = np.asarray(
+        ds_period[longitude_name].values,
+        dtype=np.float64
+    )
+
+    lat = np.asarray(
+        ds_period[latitude_name].values,
+        dtype=np.float64
+    )
+
+    # Standardize the horizontal dimension names for processing.
+    rename_dict = {}
+
+    if longitude_name != 'longitude':
+        rename_dict[longitude_name] = 'longitude'
+
+    if latitude_name != 'latitude':
+        rename_dict[latitude_name] = 'latitude'
+
+    if time_dim != 'time':
+        rename_dict[time_dim] = 'time'
+
+    ds_period = ds_period.rename(rename_dict)
+
+    # Read wind fields and standardize their dimension order.
+    u_wind = ds_period[u_variable].transpose(
+        'time', 'latitude', 'longitude'
+    ).values
+
+    v_wind = ds_period[v_variable].transpose(
+        'time', 'latitude', 'longitude'
+    ).values
+
+    time_values = ds_period['time'].values
+
+
+# ============================================================
+# 4. Validate temporal and spatial dimensions
+# ============================================================
+
+n_years = end_year - start_year + 1
+expected_months = n_years * 12
+
+validate_time_axis(
+    time_values,
+    start_year,
+    end_year
+)
+
+u_wind, v_wind = validate_wind_fields(
+    xr.DataArray(
+        u_wind,
+        dims=('time', 'latitude', 'longitude')
+    ),
+    xr.DataArray(
+        v_wind,
+        dims=('time', 'latitude', 'longitude')
+    ),
+    lat,
+    lon
+)
+
+u_wind = u_wind.values
+v_wind = v_wind.values
+
+if u_wind.shape[0] != expected_months:
+    raise ValueError(
+        f'Expected {expected_months} monthly records, '
+        f'but found {u_wind.shape[0]}.'
+    )
+
+print('\nERA5 data dimensions:')
+print(f'Time: {u_wind.shape[0]}')
+print(f'Latitude: {lat.size}')
+print(f'Longitude: {lon.size}')
+
+
+# ============================================================
+# 5. Calculate annual-mean wind fields
+# ============================================================
+
+# Reshape the monthly data into year-month-spatial dimensions.
+u_wind = u_wind.reshape(
+    n_years, 12, lat.size, lon.size
+)
+
+v_wind = v_wind.reshape(
+    n_years, 12, lat.size, lon.size
+)
+
+# Calculate annual means from the 12 monthly records.
+# NaN values are ignored at each grid point.
+with np.errstate(invalid='ignore'):
+    u_wind_annual = np.nanmean(
+        u_wind, axis=1
+    )
+
+    v_wind_annual = np.nanmean(
+        v_wind, axis=1
+    )
+
+print('\nAnnual-mean wind fields:')
+print(f'u: {u_wind_annual.shape}')
+print(f'v: {v_wind_annual.shape}')
+
+
+# ============================================================
+# 6. Extract target years
+# ============================================================
+
+target_years = validate_target_years(
+    target_years,
+    start_year,
+    end_year
+)
+
+year_indices = np.asarray(
+    [
+        year - start_year
+        for year in target_years
+    ],
+    dtype=int
+)
+
+u_wind_selected = u_wind_annual[
+    year_indices, :, :
+]
+
+v_wind_selected = v_wind_annual[
+    year_indices, :, :
+]
+
+print('\nSelected composite years:')
+print(target_years)
+
+print(f'Selected u: {u_wind_selected.shape}')
+print(f'Selected v: {v_wind_selected.shape}')
+
+
+# ============================================================
+# 7. Calculate composite mean wind fields
+# ============================================================
+
+# Calculate the equal-weight mean across the selected years.
+with np.errstate(invalid='ignore'):
+    u_wind_composite = np.nanmean(
+        u_wind_selected, axis=0
+    )
+
+    v_wind_composite = np.nanmean(
+        v_wind_selected, axis=0
+    )
+
+print('\nComposite wind fields before cyclic extension:')
+print(f'u: {u_wind_composite.shape}')
+print(f'v: {v_wind_composite.shape}')
+
+
+# ============================================================
+# 8. Add cyclic longitude point when necessary
+# ============================================================
+
+u_wind_composite, v_wind_composite, lon = (
+    add_cyclic_longitude(
+        u_wind_composite,
+        v_wind_composite,
+        lon
+    )
+)
+
+print('\nComposite wind fields after cyclic check:')
+print(f'Longitude: {lon.shape}')
+print(f'u: {u_wind_composite.shape}')
+print(f'v: {v_wind_composite.shape}')
+
+
+# ============================================================
+# 9. Save composite wind fields to NetCDF
+# ============================================================
+
+with nc.Dataset(
+    output_file,
+    'w',
+    format='NETCDF4'
+) as output_dataset:
+
+    # --------------------------------------------------------
+    # Define dimensions
+    # --------------------------------------------------------
+
+    output_dataset.createDimension(
+        'lat', lat.size
+    )
+
+    output_dataset.createDimension(
+        'lon', lon.size
+    )
+
+    # --------------------------------------------------------
+    # Create coordinate variables
+    # --------------------------------------------------------
+
+    lat_var = output_dataset.createVariable(
+        'lat',
+        'f8',
+        ('lat',)
+    )
+
+    lon_var = output_dataset.createVariable(
+        'lon',
+        'f8',
+        ('lon',)
+    )
+
+    lat_var[:] = lat
+    lon_var[:] = lon
+
+    lat_var.standard_name = 'latitude'
+    lat_var.long_name = 'Latitude'
+    lat_var.units = 'degrees_north'
+    lat_var.axis = 'Y'
+
+    lon_var.standard_name = 'longitude'
+    lon_var.long_name = 'Longitude'
+    lon_var.units = 'degrees_east'
+    lon_var.axis = 'X'
+
+    # --------------------------------------------------------
+    # Create wind variables
+    # --------------------------------------------------------
+
+    var_u = output_dataset.createVariable(
+        'u',
+        'f8',
+        ('lat', 'lon'),
+        zlib=True,
+        complevel=compression_level,
+        fill_value=fill_value
+    )
+
+    var_v = output_dataset.createVariable(
+        'v',
+        'f8',
+        ('lat', 'lon'),
+        zlib=True,
+        complevel=compression_level,
+        fill_value=fill_value
+    )
+
+    var_u[:, :] = u_wind_composite
+    var_v[:, :] = v_wind_composite
+
+    var_u.standard_name = 'eastward_wind'
+    var_u.long_name = (
+        'Composite annual-mean zonal wind at 200 hPa'
+    )
+    var_u.units = 'm s-1'
+
+    var_v.standard_name = 'northward_wind'
+    var_v.long_name = (
+        'Composite annual-mean meridional wind at 200 hPa'
+    )
+    var_v.units = 'm s-1'
+
+    # --------------------------------------------------------
+    # Global attributes
+    # --------------------------------------------------------
+
+    output_dataset.Conventions = 'CF-1.8'
+
+    output_dataset.title = (
+        'Composite ERA5 200-hPa wind fields '
+        'for selected DSAD-related years'
+    )
+
+    output_dataset.source = 'ERA5 reanalysis'
+
+    output_dataset.reference_period = (
+        f'{start_year}-{end_year}'
+    )
+
+    output_dataset.selected_years = ', '.join(
+        str(year) for year in target_years
+    )
+
+    output_dataset.number_of_composite_years = (
+        len(target_years)
+    )
+
+    output_dataset.pressure_level = '200 hPa'
+
+    output_dataset.composite_method = (
+        'Monthly wind fields were averaged to annual means. '
+        'The annual-mean fields for the selected years were '
+        'then averaged with equal weights.'
+    )
+
+    output_dataset.cyclic_longitude = (
+        'The cyclic endpoint was added only when absent.'
+    )
+
+    output_dataset.history = (
+        'Created using Python, NumPy, xarray, and netCDF4.'
+    )
+
+
+# ============================================================
+# 10. Final checks and processing summary
+# ============================================================
+
+print('\n' + '=' * 60)
+print('Composite wind fields saved successfully.')
+print('=' * 60)
+
+print(f'Output file: {output_file}')
+
+print('\nSelected years:')
+print(target_years)
+
+print('\nLongitude:')
+print(f'Number of points: {lon.size}')
+print(f'Range: {lon[0]} to {lon[-1]} degrees')
+
+print('\nLatitude:')
+print(f'Number of points: {lat.size}')
+print(f'Range: {lat[0]} to {lat[-1]} degrees')
+
+print('\nOutput dimensions:')
+print(f'u: {u_wind_composite.shape}')
+print(f'v: {v_wind_composite.shape}')
+
+print('\nZonal wind:')
+print(f'Minimum: {np.nanmin(u_wind_composite):.4f}')
+print(f'Maximum: {np.nanmax(u_wind_composite):.4f}')
+
+print('\nMeridional wind:')
+print(f'Minimum: {np.nanmin(v_wind_composite):.4f}')
+print(f'Maximum: {np.nanmax(v_wind_composite):.4f}')
+
+print('=' * 60)
