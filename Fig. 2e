@@ -1,0 +1,1597 @@
+# -*- coding: utf-8 -*-
+"""
+Plot Rossby wave rays and geopotential-height regression patterns
+associated with the Drake Passage–Southwest Atlantic SST Dipole (DSAD).
+
+Workflow
+--------
+1. Read the annual DSAD index.
+2. Read ERA5 monthly geopotential data at 300 and 500 hPa.
+3. Interpolate the data onto a regular 2-degree grid.
+4. Remove linear trends from monthly geopotential-height data
+   at each grid point.
+5. Calculate annual-mean geopotential height.
+6. Calculate grid-point linear regressions against the DSAD index.
+7. Read Rossby wave-ray trajectories and reconstruct source locations.
+8. Plot regression patterns, significant regions, wave rays,
+   and source locations.
+
+Notes
+-----
+- Geopotential is converted to geopotential height by dividing by
+  the standard gravitational acceleration.
+- Regression coefficients represent geopotential-height changes
+  per unit change in the DSAD index.
+- The ray-coordinate processing follows the longitude-selection
+  convention used in the original analysis.
+- The script assumes that ray coordinates have dimensions
+  (time, root, source, wavenumber).
+
+Dependencies
+------------
+numpy
+pandas
+xarray
+scipy
+matplotlib
+cartopy
+netCDF4
+cmaps
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+import matplotlib.pyplot as plt
+import matplotlib.path as mpath
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cartopy.mpl.ticker as ctk
+from netCDF4 import Dataset
+from scipy.stats import t as student_t
+
+import cmaps
+
+
+# =============================================================================
+# 1. User-configurable settings
+# =============================================================================
+
+CONFIG = {
+    # Input files
+    "index_file": Path(r"PATH_TO_DATA/year_yft.csv"),
+    "era5_file": Path(r"PATH_TO_DATA/hgt.nc"),
+    "ray_file": Path(r"PATH_TO_DATA/out_windDSAD.nc"),
+
+    # CSV settings
+    "csv_encoding": "gbk",
+    "year_column": "Year",
+    "index_column": "Dipole",
+
+    # Analysis period
+    "start_year": 1970,
+    "end_year": 2021,
+
+    # ERA5 variable and coordinate names
+    "geopotential_variable": "z",
+    "time_coordinate": "valid_time",
+    "latitude_coordinate": "latitude",
+    "longitude_coordinate": "longitude",
+    "pressure_coordinate": "pressure_level",
+    "expver_coordinate": "expver",
+
+    # Pressure levels in hPa
+    "pressure_levels": (300, 500),
+
+    # Regular analysis grid
+    "grid_resolution": 2.0,
+
+    # Physical constant
+    "gravity": 9.80665,
+
+    # Statistical significance level
+    "significance_level": 0.05,
+
+    # Wave-source grid
+    "source_western_longitude": 300.0,
+    "source_southern_latitude": -55.0,
+    "source_longitude_spacing": 3.0,
+    "source_latitude_spacing": 3.0,
+    "source_nlongitude": 11,
+    "source_nlatitude": 7,
+
+    # Ray selection
+    "ray_source_start": 10,
+    "ray_source_end": 76,
+    "ray_wavenumber_indices": (4, 5, 6),
+    "ray_root_indices": (0, 1, 2),
+
+    # Original ray-longitude selection convention:
+    # values > 299 degrees are shifted by -360 degrees;
+    # values between 74 and 299 degrees are excluded.
+    "ray_longitude_wrap_threshold": 299.0,
+    "ray_longitude_max": 74.0,
+
+    # Map domain
+    "map_extent": (-80.0, 70.0, -65.0, -25.0),
+
+    # Figure settings
+    "figure_size": (8.0, 8.0),
+    "figure_dpi": 500,
+    "output_file": None,
+    # Example:
+    # "output_file": Path("rossby_wave_rays_dsad_regression.pdf"),
+}
+
+
+# =============================================================================
+# 2. General utility functions
+# =============================================================================
+
+def validate_input_files(config):
+    """Check whether all required input files exist."""
+
+    required_files = (
+        config["index_file"],
+        config["era5_file"],
+        config["ray_file"],
+    )
+
+    for file_path in required_files:
+        if not Path(file_path).is_file():
+            raise FileNotFoundError(
+                f"Input file does not exist: {file_path}"
+            )
+
+
+def read_annual_index(config):
+    """
+    Read and validate the annual DSAD index.
+
+    Returns
+    -------
+    years : ndarray
+        Analysis years.
+    index : ndarray
+        Annual DSAD index.
+    """
+
+    data = pd.read_csv(
+        config["index_file"],
+        encoding=config["csv_encoding"],
+    )
+
+    year_column = config["year_column"]
+    index_column = config["index_column"]
+
+    # Support the original CSV format if the year column is unnamed.
+    if year_column not in data.columns:
+        if "Unnamed: 0" in data.columns:
+            year_column = "Unnamed: 0"
+        else:
+            raise KeyError(
+                f"Year column '{year_column}' was not found in the CSV file."
+            )
+
+    if index_column not in data.columns:
+        raise KeyError(
+            f"Index column '{index_column}' was not found in the CSV file."
+        )
+
+    data = data[[year_column, index_column]].copy()
+
+    data[year_column] = pd.to_numeric(
+        data[year_column],
+        errors="coerce",
+    )
+
+    data[index_column] = pd.to_numeric(
+        data[index_column],
+        errors="coerce",
+    )
+
+    data = data.dropna(subset=[year_column])
+    data[year_column] = data[year_column].astype(int)
+
+    start_year = config["start_year"]
+    end_year = config["end_year"]
+
+    data = data[
+        (data[year_column] >= start_year)
+        & (data[year_column] <= end_year)
+    ]
+
+    if data[year_column].duplicated().any():
+        raise ValueError(
+            "The annual index contains duplicated years."
+        )
+
+    expected_years = np.arange(
+        start_year,
+        end_year + 1,
+    )
+
+    data = data.set_index(year_column).reindex(expected_years)
+
+    years = data.index.to_numpy(dtype=int)
+    index = data[index_column].to_numpy(dtype=float)
+
+    if np.any(~np.isfinite(index)):
+        missing_years = years[~np.isfinite(index)]
+
+        raise ValueError(
+            "The annual DSAD index contains missing or non-finite values "
+            f"for years: {missing_years.tolist()}"
+        )
+
+    return years, index
+
+
+def find_coordinate_name(dataset, requested_name, candidates):
+    """Find a coordinate name in an xarray Dataset."""
+
+    if requested_name in dataset.coords:
+        return requested_name
+
+    if requested_name in dataset.dims:
+        return requested_name
+
+    for name in candidates:
+        if name in dataset.coords or name in dataset.dims:
+            return name
+
+    raise KeyError(
+        f"Could not identify coordinate '{requested_name}'. "
+        f"Available coordinates: {list(dataset.coords)}"
+    )
+
+
+# =============================================================================
+# 3. ERA5 data processing
+# =============================================================================
+
+def select_era5_geopotential(
+    dataset,
+    pressure_level,
+    config,
+):
+    """
+    Select geopotential at a specified pressure level.
+
+    The function also handles ERA5 expver dimensions when present.
+    """
+
+    variable_name = config["geopotential_variable"]
+
+    if variable_name not in dataset.data_vars:
+        raise KeyError(
+            f"Variable '{variable_name}' was not found in the ERA5 dataset."
+        )
+
+    geopotential = dataset[variable_name]
+
+    time_name = find_coordinate_name(
+        dataset,
+        config["time_coordinate"],
+        ("time", "valid_time"),
+    )
+
+    lat_name = find_coordinate_name(
+        dataset,
+        config["latitude_coordinate"],
+        ("latitude", "lat"),
+    )
+
+    lon_name = find_coordinate_name(
+        dataset,
+        config["longitude_coordinate"],
+        ("longitude", "lon"),
+    )
+
+    pressure_name = find_coordinate_name(
+        dataset,
+        config["pressure_coordinate"],
+        ("pressure_level", "level", "plev"),
+    )
+
+    # Select the requested pressure level.
+    geopotential = geopotential.sel(
+        {pressure_name: pressure_level},
+        method="nearest",
+    )
+
+    # Handle the ERA5 ensemble-version dimension, if present.
+    expver_name = config["expver_coordinate"]
+
+    if expver_name in geopotential.dims:
+        available_expver = geopotential[expver_name].values
+
+        if 1 in available_expver:
+            geopotential = geopotential.sel(
+                {expver_name: 1}
+            )
+        else:
+            geopotential = geopotential.isel(
+                {expver_name: 0}
+            )
+
+    # Restrict the temporal coverage.
+    start_date = f"{config['start_year'] - 3}-01-01"
+    end_date = f"{config['end_year']}-12-31"
+
+    geopotential = geopotential.sel(
+        {
+            time_name: slice(
+                start_date,
+                end_date,
+            )
+        }
+    )
+
+    # Convert longitudes to [-180, 180) and sort them.
+    longitude = geopotential[lon_name]
+
+    normalized_longitude = (
+        (longitude + 180.0) % 360.0
+    ) - 180.0
+
+    geopotential = geopotential.assign_coords(
+        {lon_name: normalized_longitude}
+    )
+
+    geopotential = geopotential.sortby(lon_name)
+
+    # Remove duplicated longitudes, if any.
+    _, unique_indices = np.unique(
+        geopotential[lon_name].values,
+        return_index=True,
+    )
+
+    unique_indices = np.sort(unique_indices)
+
+    geopotential = geopotential.isel(
+        {lon_name: unique_indices}
+    )
+
+    # Ensure that the data are ordered by latitude.
+    geopotential = geopotential.sortby(lat_name)
+
+    # Interpolate to a regular 2-degree grid.
+    resolution = config["grid_resolution"]
+
+    target_latitude = np.arange(
+        -90.0,
+        90.0 + resolution * 0.5,
+        resolution,
+    )
+
+    target_longitude = np.arange(
+        -180.0,
+        180.0,
+        resolution,
+    )
+
+    geopotential = geopotential.interp(
+        {
+            lat_name: target_latitude,
+            lon_name: target_longitude,
+        },
+        method="linear",
+    )
+
+    # Standardize the coordinate names.
+    geopotential = geopotential.rename(
+        {
+            time_name: "time",
+            lat_name: "latitude",
+            lon_name: "longitude",
+        }
+    )
+
+    # Load the selected and interpolated data into memory.
+    geopotential = geopotential.load()
+
+    return geopotential
+
+
+def linear_detrend_grid(data):
+    """
+    Remove a linear trend along the first dimension.
+
+    Parameters
+    ----------
+    data : ndarray
+        Array with dimensions (time, latitude, longitude).
+
+    Returns
+    -------
+    detrended : ndarray
+        Linearly detrended data with the same shape as the input.
+
+    Notes
+    -----
+    The calculation is vectorized over all grid points and supports
+    missing values.
+    """
+
+    data = np.asarray(data, dtype=float)
+
+    if data.ndim != 3:
+        raise ValueError(
+            "Input data must have dimensions "
+            "(time, latitude, longitude)."
+        )
+
+    ntime = data.shape[0]
+
+    time = np.arange(
+        ntime,
+        dtype=float,
+    )
+
+    time_3d = time[:, None, None]
+
+    valid = np.isfinite(data)
+
+    n_valid = np.sum(
+        valid,
+        axis=0,
+    )
+
+    data_valid = np.where(
+        valid,
+        data,
+        0.0,
+    )
+
+    time_valid = np.where(
+        valid,
+        time_3d,
+        0.0,
+    )
+
+    sum_data = np.sum(
+        data_valid,
+        axis=0,
+    )
+
+    sum_time = np.sum(
+        time_valid,
+        axis=0,
+    )
+
+    sum_time_squared = np.sum(
+        np.where(
+            valid,
+            time_3d ** 2,
+            0.0,
+        ),
+        axis=0,
+    )
+
+    sum_time_data = np.sum(
+        time_valid * data_valid,
+        axis=0,
+    )
+
+    denominator = (
+        n_valid * sum_time_squared
+        - sum_time ** 2
+    )
+
+    numerator = (
+        n_valid * sum_time_data
+        - sum_time * sum_data
+    )
+
+    slope = np.full(
+        data.shape[1:],
+        np.nan,
+        dtype=float,
+    )
+
+    valid_grid = (
+        (n_valid >= 2)
+        & (np.abs(denominator) > 0.0)
+    )
+
+    np.divide(
+        numerator,
+        denominator,
+        out=slope,
+        where=valid_grid,
+    )
+
+    intercept = np.full_like(
+        slope,
+        np.nan,
+    )
+
+    np.divide(
+        sum_data - slope * sum_time,
+        n_valid,
+        out=intercept,
+        where=valid_grid,
+    )
+
+    fitted_trend = (
+        intercept[None, :, :]
+        + slope[None, :, :] * time_3d
+    )
+
+    detrended = data - fitted_trend
+
+    detrended[:, ~valid_grid] = np.nan
+
+    return detrended
+
+
+def calculate_annual_geopotential_height(
+    dataset,
+    pressure_level,
+    config,
+):
+    """
+    Calculate annual-mean geopotential height at a given pressure level.
+
+    Processing steps
+    ----------------
+    1. Select the pressure level.
+    2. Interpolate to a regular grid.
+    3. Remove monthly linear trends at each grid point.
+    4. Calculate annual means.
+    5. Convert geopotential to geopotential height.
+    """
+
+    geopotential = select_era5_geopotential(
+        dataset,
+        pressure_level,
+        config,
+    )
+
+    monthly_data = geopotential.values
+
+    time_values = pd.DatetimeIndex(
+        geopotential["time"].values
+    )
+
+    start_year = config["start_year"]
+    end_year = config["end_year"]
+
+    # Verify that the monthly time series is complete.
+    expected_months = pd.date_range(
+        start=f"{start_year - 3}-01-01",
+        end=f"{end_year}-12-01",
+        freq="MS",
+    )
+
+    if len(time_values) != len(expected_months):
+        raise ValueError(
+            f"Unexpected number of monthly records at "
+            f"{pressure_level} hPa: "
+            f"expected {len(expected_months)}, "
+            f"received {len(time_values)}."
+        )
+
+    if not np.array_equal(
+        time_values.to_period("M"),
+        expected_months.to_period("M"),
+    ):
+        raise ValueError(
+            "The ERA5 monthly time coordinate is incomplete "
+            "or does not match the expected analysis period."
+        )
+
+    # Remove linear trends from the monthly data.
+    detrended_data = linear_detrend_grid(
+        monthly_data
+    )
+
+    # Reconstruct the xarray DataArray.
+    detrended = xr.DataArray(
+        detrended_data,
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": geopotential["time"].values,
+            "latitude": geopotential["latitude"].values,
+            "longitude": geopotential["longitude"].values,
+        },
+    )
+
+    # Calculate annual means.
+    annual_data = (
+        detrended
+        .groupby("time.year")
+        .mean(dim="time", skipna=True)
+        .sel(
+            year=slice(
+                start_year,
+                end_year,
+            )
+        )
+    )
+
+    # Convert geopotential to geopotential height.
+    geopotential_height = (
+        annual_data.values / config["gravity"]
+    )
+
+    years = annual_data["year"].values.astype(int)
+
+    expected_years = np.arange(
+        start_year,
+        end_year + 1,
+    )
+
+    if not np.array_equal(
+        years,
+        expected_years,
+    ):
+        raise ValueError(
+            "Annual geopotential-height years do not match "
+            "the requested analysis period."
+        )
+
+    return (
+        geopotential_height,
+        annual_data["latitude"].values,
+        annual_data["longitude"].values,
+    )
+
+
+# =============================================================================
+# 4. Grid-point linear regression
+# =============================================================================
+
+def gridpoint_regression(predictor, predictand):
+    """
+    Calculate grid-point linear regression using vectorized operations.
+
+    Parameters
+    ----------
+    predictor : ndarray
+        One-dimensional predictor time series, shape (year,).
+
+    predictand : ndarray
+        Predictand field, shape (year, latitude, longitude).
+
+    Returns
+    -------
+    slope : ndarray
+        Regression slope at each grid point.
+
+    correlation : ndarray
+        Pearson correlation coefficient at each grid point.
+
+    p_value : ndarray
+        Two-sided p-value at each grid point.
+    """
+
+    predictor = np.asarray(
+        predictor,
+        dtype=float,
+    )
+
+    predictand = np.asarray(
+        predictand,
+        dtype=float,
+    )
+
+    if predictand.ndim != 3:
+        raise ValueError(
+            "Predictand must have dimensions "
+            "(year, latitude, longitude)."
+        )
+
+    if predictor.ndim != 1:
+        raise ValueError(
+            "Predictor must be a one-dimensional time series."
+        )
+
+    if predictor.size != predictand.shape[0]:
+        raise ValueError(
+            "Predictor and predictand have inconsistent time dimensions."
+        )
+
+    x = predictor[:, None, None]
+    y = predictand
+
+    valid = (
+        np.isfinite(x)
+        & np.isfinite(y)
+    )
+
+    n = np.sum(
+        valid,
+        axis=0,
+    )
+
+    x_valid = np.where(
+        valid,
+        x,
+        0.0,
+    )
+
+    y_valid = np.where(
+        valid,
+        y,
+        0.0,
+    )
+
+    sum_x = np.sum(
+        x_valid,
+        axis=0,
+    )
+
+    sum_y = np.sum(
+        y_valid,
+        axis=0,
+    )
+
+    mean_x = np.full_like(
+        sum_x,
+        np.nan,
+        dtype=float,
+    )
+
+    mean_y = np.full_like(
+        sum_y,
+        np.nan,
+        dtype=float,
+    )
+
+    np.divide(
+        sum_x,
+        n,
+        out=mean_x,
+        where=n > 0,
+    )
+
+    np.divide(
+        sum_y,
+        n,
+        out=mean_y,
+        where=n > 0,
+    )
+
+    dx = np.where(
+        valid,
+        x - mean_x[None, :, :],
+        0.0,
+    )
+
+    dy = np.where(
+        valid,
+        y - mean_y[None, :, :],
+        0.0,
+    )
+
+    covariance = np.sum(
+        dx * dy,
+        axis=0,
+    )
+
+    variance_x = np.sum(
+        dx ** 2,
+        axis=0,
+    )
+
+    variance_y = np.sum(
+        dy ** 2,
+        axis=0,
+    )
+
+    slope = np.full_like(
+        mean_x,
+        np.nan,
+    )
+
+    correlation = np.full_like(
+        mean_x,
+        np.nan,
+    )
+
+    p_value = np.full_like(
+        mean_x,
+        np.nan,
+    )
+
+    valid_grid = (
+        (n >= 3)
+        & (variance_x > 0.0)
+        & (variance_y > 0.0)
+    )
+
+    np.divide(
+        covariance,
+        variance_x,
+        out=slope,
+        where=valid_grid,
+    )
+
+    np.divide(
+        covariance,
+        np.sqrt(variance_x * variance_y),
+        out=correlation,
+        where=valid_grid,
+    )
+
+    # Numerical protection against small rounding errors.
+    correlation = np.clip(
+        correlation,
+        -1.0,
+        1.0,
+    )
+
+    # Two-sided Student's t test.
+    r_squared = correlation ** 2
+
+    t_statistic = np.full_like(
+        correlation,
+        np.nan,
+    )
+
+    np.divide(
+        correlation * np.sqrt(n - 2),
+        np.sqrt(1.0 - r_squared),
+        out=t_statistic,
+        where=valid_grid & (r_squared < 1.0),
+    )
+
+    perfect_correlation = (
+        valid_grid
+        & np.isclose(r_squared, 1.0)
+    )
+
+    t_statistic[perfect_correlation] = np.inf
+
+    p_value[valid_grid] = (
+        2.0
+        * student_t.sf(
+            np.abs(t_statistic[valid_grid]),
+            df=n[valid_grid] - 2,
+        )
+    )
+
+    return slope, correlation, p_value
+
+
+# =============================================================================
+# 5. Rossby wave-ray data
+# =============================================================================
+
+def reconstruct_source_locations(config):
+    """
+    Reconstruct source locations using the same ordering as
+    WR.set_source_matrix().
+
+    Latitude is the outer loop and longitude is the inner loop.
+    """
+
+    west_lon = config["source_western_longitude"]
+    south_lat = config["source_southern_latitude"]
+
+    dlon = config["source_longitude_spacing"]
+    dlat = config["source_latitude_spacing"]
+
+    nlon = config["source_nlongitude"]
+    nlat = config["source_nlatitude"]
+
+    source_lon = []
+    source_lat = []
+
+    for iy in range(nlat):
+        for ix in range(nlon):
+
+            longitude = (
+                west_lon + ix * dlon
+            ) % 360.0
+
+            latitude = (
+                south_lat + iy * dlat
+            )
+
+            source_lon.append(longitude)
+            source_lat.append(latitude)
+
+    source_lon = np.asarray(
+        source_lon,
+        dtype=float,
+    )
+
+    source_lat = np.asarray(
+        source_lat,
+        dtype=float,
+    )
+
+    # Apply the longitude convention used in the original figure.
+    source_lon[source_lon > 299.0] -= 360.0
+
+    return source_lon, source_lat
+
+
+def read_ray_data(config):
+    """
+    Read Rossby wave-ray trajectories from a NetCDF file.
+
+    Expected dimensions
+    -------------------
+    rlon, rlat : (time, root, source, wavenumber)
+    """
+
+    with Dataset(config["ray_file"], mode="r") as nc:
+
+        required_variables = (
+            "rlon",
+            "rlat",
+            "zwn",
+            "source_index",
+        )
+
+        for variable_name in required_variables:
+            if variable_name not in nc.variables:
+                raise KeyError(
+                    f"Variable '{variable_name}' "
+                    "was not found in the ray NetCDF file."
+                )
+
+        longitude = np.asarray(
+            nc.variables["rlon"][:],
+            dtype=float,
+        )
+
+        latitude = np.asarray(
+            nc.variables["rlat"][:],
+            dtype=float,
+        )
+
+        wavenumber = np.asarray(
+            nc.variables["zwn"][:],
+        )
+
+        source_index = np.asarray(
+            nc.variables["source_index"][:],
+        )
+
+    # Mask invalid NetCDF values.
+    longitude = np.ma.filled(
+        longitude,
+        np.nan,
+    )
+
+    latitude = np.ma.filled(
+        latitude,
+        np.nan,
+    )
+
+    longitude = np.asarray(
+        longitude,
+        dtype=float,
+    )
+
+    latitude = np.asarray(
+        latitude,
+        dtype=float,
+    )
+
+    if longitude.shape != latitude.shape:
+        raise ValueError(
+            "Ray longitude and latitude arrays must have identical shapes."
+        )
+
+    if longitude.ndim != 4:
+        raise ValueError(
+            "Ray coordinates must have four dimensions: "
+            "(time, root, source, wavenumber). "
+            f"Received shape: {longitude.shape}"
+        )
+
+    print("Wavenumber shape:", wavenumber.shape)
+    print("Source-index shape:", source_index.shape)
+    print("Ray-longitude shape:", longitude.shape)
+    print("Ray-latitude shape:", latitude.shape)
+
+    return longitude, latitude, wavenumber, source_index
+
+
+def process_ray_longitudes(longitude, config):
+    """
+    Apply the longitude-processing convention used in the original script.
+
+    Values greater than the wrap threshold are shifted by -360 degrees.
+    Values above the specified longitude limit are excluded.
+    """
+
+    longitude = np.asarray(
+        longitude,
+        dtype=float,
+    ).copy()
+
+    wrap_threshold = config[
+        "ray_longitude_wrap_threshold"
+    ]
+
+    longitude_max = config[
+        "ray_longitude_max"
+    ]
+
+    # Exclude invalid values outside the expected longitude range.
+    longitude[
+        (longitude < 0.0)
+        | (longitude > 360.0)
+    ] = np.nan
+
+    # Convert the selected western longitudes to negative values.
+    wrap_mask = longitude > wrap_threshold
+
+    longitude[wrap_mask] -= 360.0
+
+    # Retain only the longitude sector used in the original analysis.
+    longitude[
+        longitude > longitude_max
+    ] = np.nan
+
+    return longitude
+
+
+# =============================================================================
+# 6. Plotting functions
+# =============================================================================
+
+def create_map_axes(config):
+    """Create the map projection and configure the map axes."""
+
+    left_lon, right_lon, lower_lat, upper_lat = (
+        config["map_extent"]
+    )
+
+    central_lon = (
+        left_lon + right_lon
+    ) * 0.5
+
+    central_lat = (
+        lower_lat + upper_lat
+    ) * 0.5
+
+    projection = ccrs.NearsidePerspective(
+        central_longitude=central_lon,
+        central_latitude=central_lat,
+    )
+
+    fig = plt.figure(
+        figsize=config["figure_size"],
+        dpi=config["figure_dpi"],
+    )
+
+    ax = fig.add_axes(
+        [0.15, 0.20, 0.65, 0.65],
+        projection=projection,
+    )
+
+    ax.set_extent(
+        [
+            left_lon,
+            right_lon,
+            lower_lat,
+            upper_lat,
+        ],
+        crs=ccrs.PlateCarree(),
+    )
+
+    ax.add_feature(
+        cfeature.COASTLINE.with_scale("110m"),
+        linewidth=0.6,
+        zorder=5,
+    )
+
+    # Add a geographic boundary to the map.
+    boundary_vertices = [
+        [left_lon, lower_lat],
+        [right_lon, lower_lat],
+        [right_lon, upper_lat],
+        [left_lon, upper_lat],
+        [left_lon, lower_lat],
+    ]
+
+    boundary_path = mpath.Path(
+        boundary_vertices
+    ).interpolated(30)
+
+    ax.set_boundary(
+        boundary_path,
+        transform=ccrs.PlateCarree(),
+    )
+
+    # Configure gridlines.
+    gridlines = ax.gridlines(
+        draw_labels=True,
+        x_inline=False,
+        y_inline=False,
+        linestyle="dashed",
+        linewidth=0.5,
+        alpha=0.6,
+    )
+
+    gridlines.top_labels = False
+    gridlines.right_labels = False
+    gridlines.rotate_labels = False
+
+    gridlines.xlocator = ctk.LongitudeLocator(2)
+    gridlines.ylocator = ctk.LatitudeLocator(3)
+
+    gridlines.xformatter = ctk.LongitudeFormatter(
+        zero_direction_label=True
+    )
+
+    gridlines.yformatter = ctk.LatitudeFormatter()
+
+    gridlines.xlabel_style = {
+        "size": 7.5,
+    }
+
+    gridlines.ylabel_style = {
+        "size": 7.5,
+    }
+
+    return fig, ax
+
+
+def plot_regression_patterns(
+    ax,
+    longitude,
+    latitude,
+    slope_300,
+    slope_500,
+    p_500,
+    config,
+):
+    """
+    Plot 500-hPa regression shading and 300-hPa regression contours.
+    """
+
+    significance_level = config[
+        "significance_level"
+    ]
+
+    # Regression shading at 500 hPa.
+    levels = np.arange(
+        -3.0,
+        3.5,
+        0.5,
+    )
+
+    contour_filled = ax.contourf(
+        longitude,
+        latitude,
+        slope_500,
+        levels=levels,
+        zorder=0,
+        extend="both",
+        transform=ccrs.PlateCarree(),
+        cmap=plt.cm.RdBu_r,
+    )
+
+    # Stippling indicates statistically significant regression coefficients.
+    significant = np.where(
+        p_500 < significance_level,
+        1.0,
+        np.nan,
+    )
+
+    ax.contourf(
+        longitude,
+        latitude,
+        significant,
+        levels=[0.5, 1.5],
+        zorder=2,
+        hatches=[".."],
+        colors="none",
+        transform=ccrs.PlateCarree(),
+    )
+
+    # Regression contours at 300 hPa.
+    contour_lines = ax.contour(
+        longitude,
+        latitude,
+        slope_300,
+        levels=5,
+        colors="black",
+        linewidths=0.5,
+        zorder=4,
+        transform=ccrs.PlateCarree(),
+    )
+
+    ax.clabel(
+        contour_lines,
+        inline=True,
+        fontsize=6,
+        fmt="%.1f",
+        colors="black",
+        use_clabeltext=True,
+    )
+
+    return contour_filled
+
+
+def plot_wave_rays(
+    ax,
+    longitude,
+    latitude,
+    config,
+):
+    """Plot the selected Rossby wave-ray trajectories."""
+
+    ntime, nroot, nsource, nwavenumber = (
+        longitude.shape
+    )
+
+    source_start = config["ray_source_start"]
+    source_end = config["ray_source_end"]
+
+    root_indices = config["ray_root_indices"]
+    wavenumber_indices = config["ray_wavenumber_indices"]
+
+    lower_lat = config["map_extent"][2]
+    upper_lat = config["map_extent"][3]
+
+    # Check the requested indices against the actual array dimensions.
+    if source_start < 0 or source_end > nsource:
+        raise IndexError(
+            "The requested source-index range exceeds "
+            f"the available number of sources ({nsource})."
+        )
+
+    for root_index in root_indices:
+        if not 0 <= root_index < nroot:
+            raise IndexError(
+                f"Invalid root index: {root_index}"
+            )
+
+    for wavenumber_index in wavenumber_indices:
+        if not 0 <= wavenumber_index < nwavenumber:
+            raise IndexError(
+                f"Invalid wavenumber index: {wavenumber_index}"
+            )
+
+    for source_index in range(
+        source_start,
+        source_end,
+    ):
+
+        for wavenumber_index in wavenumber_indices:
+
+            for root_index in root_indices:
+
+                x = longitude[
+                    :,
+                    root_index,
+                    source_index,
+                    wavenumber_index,
+                ]
+
+                y = latitude[
+                    :,
+                    root_index,
+                    source_index,
+                    wavenumber_index,
+                ]
+
+                valid = (
+                    np.isfinite(x)
+                    & np.isfinite(y)
+                    & (y >= lower_lat)
+                    & (y <= upper_lat)
+                )
+
+                # Preserve the original latitude and longitude filtering.
+                x_plot = np.where(
+                    valid,
+                    x,
+                    np.nan,
+                )
+
+                y_plot = np.where(
+                    valid,
+                    y,
+                    np.nan,
+                )
+
+                ax.plot(
+                    x_plot,
+                    y_plot,
+                    linewidth=0.6,
+                    color="darkslateblue",
+                    alpha=0.4,
+                    transform=ccrs.PlateCarree(),
+                    zorder=6,
+                )
+
+
+def plot_source_locations(
+    ax,
+    source_longitude,
+    source_latitude,
+):
+    """Plot the reconstructed wave-source locations."""
+
+    ax.scatter(
+        source_longitude,
+        source_latitude,
+        color="green",
+        s=3,
+        zorder=15,
+        transform=ccrs.PlateCarree(),
+    )
+
+
+def finalize_figure(
+    fig,
+    ax,
+    contour_filled,
+    config,
+):
+    """Add the colorbar and save or display the figure."""
+
+    colorbar = fig.colorbar(
+        contour_filled,
+        ax=ax,
+        orientation="vertical",
+        shrink=0.55,
+        pad=0.06,
+    )
+
+    colorbar.ax.tick_params(
+        labelsize=7,
+    )
+
+    colorbar.set_label(
+        "Regression coefficient (gpm per unit DSAD index)",
+        fontsize=8,
+    )
+
+    output_file = config["output_file"]
+
+    if output_file is not None:
+        output_file = Path(output_file)
+
+        output_file.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        fig.savefig(
+            output_file,
+            dpi=config["figure_dpi"],
+            bbox_inches="tight",
+        )
+
+        print(
+            f"Figure saved to: {output_file.resolve()}"
+        )
+
+    plt.show()
+
+
+# =============================================================================
+# 7. Main analysis
+# =============================================================================
+
+def main():
+    """Run the complete DSAD regression and Rossby wave-ray analysis."""
+
+    validate_input_files(CONFIG)
+
+    # -------------------------------------------------------------------------
+    # Read the annual DSAD index
+    # -------------------------------------------------------------------------
+
+    years, dsad_index = read_annual_index(
+        CONFIG
+    )
+
+    print(
+        f"Analysis period: {years[0]}–{years[-1]}"
+    )
+
+    print(
+        f"Number of annual records: {len(years)}"
+    )
+
+    # -------------------------------------------------------------------------
+    # Open the ERA5 dataset
+    # -------------------------------------------------------------------------
+
+    with xr.open_dataset(
+        CONFIG["era5_file"]
+    ) as era5_dataset:
+
+        # 300-hPa geopotential height.
+        hgt_300, latitude, longitude = (
+            calculate_annual_geopotential_height(
+                era5_dataset,
+                pressure_level=CONFIG["pressure_levels"][0],
+                config=CONFIG,
+            )
+        )
+
+        # 500-hPa geopotential height.
+        hgt_500, latitude_500, longitude_500 = (
+            calculate_annual_geopotential_height(
+                era5_dataset,
+                pressure_level=CONFIG["pressure_levels"][1],
+                config=CONFIG,
+            )
+        )
+
+    # -------------------------------------------------------------------------
+    # Check the spatial and temporal dimensions
+    # -------------------------------------------------------------------------
+
+    if not np.array_equal(
+        latitude,
+        latitude_500,
+    ):
+        raise ValueError(
+            "Latitude grids at 300 and 500 hPa do not match."
+        )
+
+    if not np.array_equal(
+        longitude,
+        longitude_500,
+    ):
+        raise ValueError(
+            "Longitude grids at 300 and 500 hPa do not match."
+        )
+
+    if hgt_300.shape[0] != len(years):
+        raise ValueError(
+            "The 300-hPa data and DSAD index have inconsistent "
+            "time dimensions."
+        )
+
+    if hgt_500.shape[0] != len(years):
+        raise ValueError(
+            "The 500-hPa data and DSAD index have inconsistent "
+            "time dimensions."
+        )
+
+    print(
+        "300-hPa data shape:",
+        hgt_300.shape,
+    )
+
+    print(
+        "500-hPa data shape:",
+        hgt_500.shape,
+    )
+
+    # -------------------------------------------------------------------------
+    # Grid-point regression against the DSAD index
+    # -------------------------------------------------------------------------
+
+    slope_300, r_300, p_300 = gridpoint_regression(
+        dsad_index,
+        hgt_300,
+    )
+
+    slope_500, r_500, p_500 = gridpoint_regression(
+        dsad_index,
+        hgt_500,
+    )
+
+    print(
+        "Regression calculations completed."
+    )
+
+    print(
+        "300-hPa significant grid points:",
+        np.sum(p_300 < CONFIG["significance_level"]),
+    )
+
+    print(
+        "500-hPa significant grid points:",
+        np.sum(p_500 < CONFIG["significance_level"]),
+    )
+
+    # -------------------------------------------------------------------------
+    # Read and process Rossby wave-ray trajectories
+    # -------------------------------------------------------------------------
+
+    (
+        ray_longitude,
+        ray_latitude,
+        wavenumber,
+        source_index,
+    ) = read_ray_data(CONFIG)
+
+    ray_longitude = process_ray_longitudes(
+        ray_longitude,
+        CONFIG,
+    )
+
+    source_longitude, source_latitude = (
+        reconstruct_source_locations(CONFIG)
+    )
+
+    print(
+        "Number of reconstructed sources:",
+        len(source_longitude),
+    )
+
+    if len(source_longitude) != CONFIG["source_nlongitude"] * CONFIG["source_nlatitude"]:
+        raise RuntimeError(
+            "The reconstructed source count is inconsistent "
+            "with the configured source grid."
+        )
+
+    if len(source_longitude) != ray_longitude.shape[2]:
+        raise ValueError(
+            "The number of reconstructed sources does not match "
+            "the source dimension in the ray data. "
+            f"Reconstructed: {len(source_longitude)}, "
+            f"ray data: {ray_longitude.shape[2]}."
+        )
+
+    # -------------------------------------------------------------------------
+    # Create the map
+    # -------------------------------------------------------------------------
+
+    fig, ax = create_map_axes(
+        CONFIG
+    )
+
+    # -------------------------------------------------------------------------
+    # Plot regression patterns
+    # -------------------------------------------------------------------------
+
+    contour_filled = plot_regression_patterns(
+        ax=ax,
+        longitude=longitude,
+        latitude=latitude,
+        slope_300=slope_300,
+        slope_500=slope_500,
+        p_500=p_500,
+        config=CONFIG,
+    )
+
+    # -------------------------------------------------------------------------
+    # Plot Rossby wave rays
+    # -------------------------------------------------------------------------
+
+    plot_wave_rays(
+        ax=ax,
+        longitude=ray_longitude,
+        latitude=ray_latitude,
+        config=CONFIG,
+    )
+
+    # -------------------------------------------------------------------------
+    # Plot source locations
+    # -------------------------------------------------------------------------
+
+    plot_source_locations(
+        ax=ax,
+        source_longitude=source_longitude,
+        source_latitude=source_latitude,
+    )
+
+    # -------------------------------------------------------------------------
+    # Finalize the figure
+    # -------------------------------------------------------------------------
+
+    finalize_figure(
+        fig,
+        ax,
+        contour_filled,
+        CONFIG,
+    )
+
+
+# =============================================================================
+# 8. Script entry point
+# =============================================================================
+
+if __name__ == "__main__":
+    main()
