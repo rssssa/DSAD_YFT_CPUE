@@ -1,0 +1,658 @@
+# -*- coding: utf-8 -*-
+"""
+interpolation.py, from https://github.com/yinan-codes/Rossby-wave-ray-tracing
+
+Bilinear interpolation utilities for structured grid data.
+
+This module provides pointwise and batch bilinear interpolation
+methods, including an optional MetPy-based interpolation interface.
+
+Functions
+---------
+check_err
+    Report interpolation error codes.
+dmonoinc
+    Check whether a one-dimensional array is strictly increasing.
+batch_linint2_metpy
+    Perform batch interpolation using MetPy or NumPy.
+get_pixel_value
+    Extract grid values at specified integer indices.
+bilinear_interpolation_
+    Perform vectorized bilinear interpolation for multiple points.
+bilinear_interpolation
+    Provide a compatibility interface for batch interpolation.
+linint2_point
+    Perform bilinear interpolation at a single target point.
+
+Dependencies
+------------
+numpy
+constants.py
+
+Optional dependencies
+---------------------
+metpy
+    Required only when mode='original' is selected in
+    batch_linint2_metpy.
+"""
+
+import numpy as np
+
+from constants import delt
+
+
+# ============================================================
+# Error handling and coordinate validation
+# ============================================================
+
+def check_err(ier):
+    """
+    Report an interpolation error according to its error code.
+
+    Parameters
+    ----------
+    ier : int
+        Error code:
+        0 : No error.
+        1 : Insufficient input or output points.
+        2 : Coordinates are not strictly increasing.
+    """
+    if ier == 0:
+        return
+
+    if ier == 1:
+        print("Error: Insufficient points in the input or output array.")
+    else:
+        print("Error: Coordinates must be strictly increasing.")
+
+
+def dmonoinc(arr):
+    """
+    Check whether a one-dimensional array is strictly increasing.
+
+    Parameters
+    ----------
+    arr : array_like
+        Input coordinate array.
+
+    Returns
+    -------
+    int
+        0 : Strictly increasing.
+        1 : Invalid dimension or insufficient data points.
+        2 : Not strictly increasing.
+    """
+    arr = np.asarray(arr)
+
+    if arr.ndim != 1 or arr.size < 2:
+        return 1
+
+    if np.any(np.diff(arr) <= 0):
+        return 2
+
+    return 0
+
+
+def _is_missing(values, missing_value):
+    """
+    Identify missing values in an array.
+
+    Both NaN-based and explicitly defined missing-value
+    indicators are supported.
+
+    Parameters
+    ----------
+    values : array_like
+        Input data.
+    missing_value : scalar
+        Missing-value indicator.
+
+    Returns
+    -------
+    ndarray of bool
+        Boolean mask identifying missing values.
+    """
+    values = np.asarray(values)
+
+    if np.isscalar(missing_value) and np.isnan(missing_value):
+        return np.isnan(values)
+
+    return values == missing_value
+
+
+# ============================================================
+# Batch interpolation interface
+# ============================================================
+
+def batch_linint2_metpy(
+        xi, yi, fi, xo, yo, fo_missing=np.nan,
+        xcyclic=False, mode="original", all_dtype="float64"):
+    """
+    Interpolate gridded data at multiple target locations.
+
+    Two interpolation methods are supported:
+
+    1. 'original': Use the MetPy interpolation interface.
+    2. 'numpy': Use the vectorized bilinear interpolation
+       implemented in this module.
+
+    Parameters
+    ----------
+    xi, yi : array_like
+        One-dimensional source grid coordinates.
+        Both arrays must be strictly increasing.
+
+    fi : ndarray
+        Source grid data.
+
+        For mode='original':
+            Shape (len(xi), len(yi)).
+
+        For mode='numpy':
+            Shape (len(xi), len(yi), nvars).
+
+    xo, yo : array_like
+        One-dimensional target coordinates with equal lengths.
+
+    fo_missing : float, optional
+        Missing-value indicator. Default is NaN.
+
+    xcyclic : bool, optional
+        Whether periodic boundary conditions are applied
+        along the x direction. Default is False.
+
+    mode : {'original', 'numpy'}, optional
+        Interpolation method. Default is 'original'.
+
+    all_dtype : str or dtype, optional
+        Output data type for the NumPy interpolation method.
+        Default is 'float64'.
+
+    Returns
+    -------
+    ndarray
+        Interpolated values.
+
+        For mode='original':
+            Shape (npoints,).
+
+        For mode='numpy':
+            Shape (npoints, nvars).
+
+    Raises
+    ------
+    ValueError
+        If input dimensions or coordinate arrays are invalid.
+
+    ImportError
+        If MetPy is unavailable when mode='original' is selected.
+    """
+    xi = np.asarray(xi, dtype=float)
+    yi = np.asarray(yi, dtype=float)
+    xo = np.asarray(xo, dtype=float)
+    yo = np.asarray(yo, dtype=float)
+    fi = np.asarray(fi)
+
+    if xi.ndim != 1 or yi.ndim != 1:
+        raise ValueError(
+            "xi and yi must be one-dimensional arrays."
+        )
+
+    if xo.ndim != 1 or yo.ndim != 1 or xo.size != yo.size:
+        raise ValueError(
+            "xo and yo must be one-dimensional arrays "
+            "with equal lengths."
+        )
+
+    if dmonoinc(xi) != 0 or dmonoinc(yi) != 0:
+        raise ValueError(
+            "xi and yi must be strictly increasing."
+        )
+
+    # --------------------------------------------------------
+    # Method 1: MetPy-based interpolation
+    # --------------------------------------------------------
+
+    if mode == "original":
+
+        if fi.shape != (xi.size, yi.size):
+            raise ValueError(
+                "In original mode, fi must have shape "
+                "(len(xi), len(yi))."
+            )
+
+        try:
+            from metpy.interpolate import interpolate_to_points
+
+        except ImportError as exc:
+            raise ImportError(
+                "MetPy is required for mode='original'. "
+                "Install it using 'conda install -c conda-forge metpy', "
+                "or select mode='numpy'."
+            ) from exc
+
+        # Extend the source grid periodically along the x direction.
+        if xcyclic:
+            dx = xi[1] - xi[0]
+            period = (xi[-1] - xi[0]) + dx
+
+            xo_work = ((xo - xi[0]) % period) + xi[0]
+
+            xi_work = np.concatenate(
+                ([xi[0] - dx], xi, [xi[-1] + dx])
+            )
+
+            fi_work = np.concatenate(
+                (fi[-1:, :], fi, fi[:1, :]),
+                axis=0
+            )
+
+        else:
+            xo_work = xo
+            xi_work = xi
+            fi_work = fi
+
+        # MetPy coordinates are arranged as (y, x).
+        points = np.column_stack((yo, xo_work))
+
+        grid_x, grid_y = np.meshgrid(
+            xi_work, yi, indexing="ij"
+        )
+
+        grid_points = np.column_stack(
+            (grid_y.ravel(), grid_x.ravel())
+        )
+
+        grid_values = fi_work.ravel()
+
+        valid = ~_is_missing(grid_values, fo_missing)
+
+        if not np.any(valid):
+            return np.full(
+                xo.shape, fo_missing, dtype=float
+            )
+
+        result = interpolate_to_points(
+            grid_points[valid],
+            grid_values[valid],
+            points
+        )
+
+        return np.asarray(result)
+
+    # --------------------------------------------------------
+    # Method 2: Vectorized NumPy interpolation
+    # --------------------------------------------------------
+
+    elif mode == "numpy":
+
+        if fi.ndim != 3:
+            raise ValueError(
+                "In numpy mode, fi must have shape "
+                "(len(xi), len(yi), nvars)."
+            )
+
+        if fi.shape[:2] != (xi.size, yi.size):
+            raise ValueError(
+                "The first two dimensions of fi must match "
+                "the lengths of xi and yi."
+            )
+
+        dx = xi[1] - xi[0]
+        dy = yi[1] - yi[0]
+
+        if xcyclic:
+            period = (xi[-1] - xi[0]) + dx
+            xo_work = ((xo - xi[0]) % period) + xi[0]
+        else:
+            xo_work = xo
+
+        # Convert physical coordinates into fractional grid indices.
+        ix = (xo_work - xi[0]) / dx
+        iy = (yo - yi[0]) / dy
+
+        return bilinear_interpolation_(
+            fi[np.newaxis, ...],
+            ix,
+            iy,
+            xcyclic=xcyclic,
+            all_dtype=all_dtype
+        )
+
+    else:
+        raise ValueError(
+            "mode must be either 'original' or 'numpy'."
+        )
+
+
+# ============================================================
+# Vectorized bilinear interpolation
+# ============================================================
+
+def get_pixel_value(imgs, x, y):
+    """
+    Extract grid values at specified integer indices.
+
+    Parameters
+    ----------
+    imgs : ndarray
+        Four-dimensional input array with shape
+        (1, nlon, nlat, nvars).
+
+    x, y : array_like
+        Integer grid indices of the target locations.
+
+    Returns
+    -------
+    ndarray
+        Extracted values with shape (npoints, nvars).
+    """
+    return imgs[0, x, y, :]
+
+
+def bilinear_interpolation_(
+        imgs, x, y, xcyclic=False, all_dtype="float64"):
+    """
+    Perform vectorized bilinear interpolation at multiple points.
+
+    The interpolation is applied to a structured grid with
+    regularly spaced coordinates.
+
+    Parameters
+    ----------
+    imgs : ndarray
+        Four-dimensional input array with shape
+        (1, nlon, nlat, nvars).
+
+    x, y : array_like
+        One-dimensional arrays containing fractional grid
+        indices of the target locations.
+
+    xcyclic : bool, optional
+        Compatibility parameter retained from the original
+        implementation. Periodic wrapping is handled by the
+        calling function when applicable.
+
+    all_dtype : str or dtype, optional
+        Output data type. Default is 'float64'.
+
+    Returns
+    -------
+    ndarray
+        Interpolated values with shape (npoints, nvars).
+
+    Notes
+    -----
+    Grid indices outside the domain are clipped to the nearest
+    boundary indices. The interpolation weights are calculated
+    using the original, unclipped fractional indices.
+    """
+    imgs = np.asarray(imgs)
+
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+
+    if imgs.ndim != 4 or imgs.shape[0] != 1:
+        raise ValueError(
+            "imgs must have shape (1, nlon, nlat, nvars)."
+        )
+
+    if x.ndim != 1 or y.ndim != 1 or x.size != y.size:
+        raise ValueError(
+            "x and y must be one-dimensional arrays "
+            "with equal lengths."
+        )
+
+    _, width, height, _ = imgs.shape
+
+    # Determine the four surrounding grid indices.
+    x0_raw = np.floor(x).astype(np.int64)
+    y0_raw = np.floor(y).astype(np.int64)
+
+    # Clip indices to the available grid boundaries.
+    x0 = np.clip(x0_raw, 0, width - 1)
+    x1 = np.clip(x0_raw + 1, 0, width - 1)
+
+    y0 = np.clip(y0_raw, 0, height - 1)
+    y1 = np.clip(y0_raw + 1, 0, height - 1)
+
+    # Extract values at the four surrounding grid points.
+    a = get_pixel_value(imgs, x0, y1)
+    b = get_pixel_value(imgs, x1, y1)
+    c = get_pixel_value(imgs, x0, y0)
+    d = get_pixel_value(imgs, x1, y0)
+
+    # Calculate fractional distances within each grid cell.
+    fx = x - x0_raw
+    fy = y - y0_raw
+
+    # Calculate bilinear interpolation weights.
+    wa = (1.0 - fx) * fy
+    wb = fx * fy
+    wc = (1.0 - fx) * (1.0 - fy)
+    wd = fx * (1.0 - fy)
+
+    # Compute interpolated values.
+    result = (
+        a * wa[:, np.newaxis]
+        + b * wb[:, np.newaxis]
+        + c * wc[:, np.newaxis]
+        + d * wd[:, np.newaxis]
+    )
+
+    return result.astype(all_dtype, copy=False)
+
+
+def bilinear_interpolation(
+        imgs, x, y, xcyclic=False, all_dtype="float64"):
+    """
+    Compatibility interface for vectorized bilinear interpolation.
+
+    This function retains the original program interface and
+    delegates the calculation to bilinear_interpolation_.
+
+    Parameters
+    ----------
+    imgs : ndarray
+        Four-dimensional input array.
+    x, y : array_like
+        Fractional grid indices of target locations.
+    xcyclic : bool, optional
+        Compatibility parameter.
+    all_dtype : str or dtype, optional
+        Output data type.
+
+    Returns
+    -------
+    ndarray
+        Interpolated values with shape (npoints, nvars).
+    """
+    return bilinear_interpolation_(
+        imgs,
+        x,
+        y,
+        xcyclic=xcyclic,
+        all_dtype=all_dtype
+    )
+
+
+# ============================================================
+# Pointwise bilinear interpolation
+# ============================================================
+
+def linint2_point(
+        nxi, xi, nyi, yi, fi, xcyclic, xo,
+        yo, fo_missing=np.nan, nopt=1):
+    """
+    Perform bilinear interpolation at a single target location.
+
+    This function corresponds to the original Fortran
+    linint2_point routine.
+
+    Parameters
+    ----------
+    nxi, nyi : int
+        Number of grid points in the x and y directions.
+        Both values must be at least 2.
+
+    xi, yi : array_like
+        One-dimensional source grid coordinates.
+        Both arrays must be strictly increasing.
+
+    fi : ndarray
+        Two-dimensional source grid data with shape
+        (nxi, nyi).
+
+    xcyclic : bool
+        Whether periodic boundary conditions are applied
+        along the x direction.
+
+    xo, yo : float
+        Coordinates of the target interpolation point.
+
+    fo_missing : float, optional
+        Missing-value indicator. Default is NaN.
+
+    nopt : int, optional
+        Missing-data handling option.
+
+        -1 : Return the arithmetic mean of available surrounding
+             grid values if one or more vertices are missing.
+        Other values : Return the missing-value indicator.
+
+    Returns
+    -------
+    float
+        Interpolated value. Returns fo_missing if interpolation
+        cannot be performed.
+
+    Notes
+    -----
+    Standard bilinear interpolation is used when all four
+    surrounding grid values are valid.
+    """
+    xi = np.asarray(xi, dtype=float)
+    yi = np.asarray(yi, dtype=float)
+    fi = np.asarray(fi, dtype=float)
+
+    if nxi < 2 or nyi < 2:
+        check_err(1)
+        return fo_missing
+
+    if xi.size != nxi or yi.size != nyi:
+        raise ValueError(
+            "nxi and nyi must match the lengths of xi and yi."
+        )
+
+    if fi.shape != (nxi, nyi):
+        raise ValueError(
+            "fi must have shape (nxi, nyi)."
+        )
+
+    # Validate source grid coordinates.
+    ier_x = dmonoinc(xi)
+    ier_y = dmonoinc(yi)
+
+    if ier_x != 0:
+        check_err(ier_x)
+        return fo_missing
+
+    if ier_y != 0:
+        check_err(ier_y)
+        return fo_missing
+
+    # --------------------------------------------------------
+    # Apply periodic boundary conditions along the x direction.
+    # --------------------------------------------------------
+
+    if xcyclic:
+
+        dx = xi[1] - xi[0]
+        period = (xi[-1] - xi[0]) + dx
+
+        xo = ((xo - xi[0]) % period) + xi[0]
+
+        xi_use = np.concatenate(
+            ([xi[0] - dx], xi, [xi[-1] + dx])
+        )
+
+        fi_use = np.concatenate(
+            (fi[-1:, :], fi, fi[:1, :]),
+            axis=0
+        )
+
+    else:
+        xi_use = xi
+        fi_use = fi
+
+    # Check whether the target point is within the source domain.
+    if xo < xi_use[0] or xo > xi_use[-1]:
+        return fo_missing
+
+    if yo < yi[0] or yo > yi[-1]:
+        return fo_missing
+
+    # Identify the surrounding grid cell.
+    nx = int(
+        np.searchsorted(xi_use, xo, side="right") - 1
+    )
+
+    ny = int(
+        np.searchsorted(yi, yo, side="right") - 1
+    )
+
+    nx = min(max(nx, 0), xi_use.size - 2)
+    ny = min(max(ny, 0), yi.size - 2)
+
+    # Extract values at the four cell vertices.
+    f11 = fi_use[nx, ny]
+    f21 = fi_use[nx + 1, ny]
+    f12 = fi_use[nx, ny + 1]
+    f22 = fi_use[nx + 1, ny + 1]
+
+    values = np.array(
+        [f11, f21, f12, f22],
+        dtype=float
+    )
+
+    # Identify valid surrounding grid values.
+    if np.isscalar(fo_missing) and np.isnan(fo_missing):
+        valid = np.isfinite(values)
+    else:
+        valid = values != fo_missing
+
+    # Handle missing values.
+    if not np.all(valid):
+
+        if nopt == -1:
+            valid_values = values[valid]
+
+            if valid_values.size > 0:
+                return float(np.mean(valid_values))
+
+            return fo_missing
+
+        return fo_missing
+
+    # --------------------------------------------------------
+    # Calculate bilinear interpolation weights.
+    # --------------------------------------------------------
+
+    t = (
+        (xo - xi_use[nx])
+        / (xi_use[nx + 1] - xi_use[nx])
+    )
+
+    u = (
+        (yo - yi[ny])
+        / (yi[ny + 1] - yi[ny])
+    )
+
+    # Interpolate along the x direction.
+    f_low = f11 + t * (f21 - f11)
+    f_high = f12 + t * (f22 - f12)
+
+    # Interpolate along the y direction.
+    fo = f_low + u * (f_high - f_low)
+
+    return float(fo)
