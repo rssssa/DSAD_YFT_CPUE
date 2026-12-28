@@ -1,0 +1,52 @@
+# -*- coding: utf-8 -*-
+"""
+constants.py, from https://github.com/yinan-codes/Rossby-wave-ray-tracing
+
+Physical, mathematical, and numerical constants used in the
+Rossby wave ray-tracing model.
+
+This module provides constants corresponding to the original
+Fortran constants_mod module.
+
+Dependencies
+------------
+numpy
+"""
+
+import numpy as np
+
+
+# ============================================================
+# Physical and mathematical constants
+# ============================================================
+
+pi = np.pi                         # Pi
+deg2rad = pi / 180.0               # Degrees to radians
+rad2deg = 1.0 / deg2rad            # Radians to degrees
+
+rearth = 6.3712e6                  # Earth's mean radius (m)
+omega = 7.2921e-5                  # Earth's angular rotation rate (s^-1)
+
+
+# ============================================================
+# Numerical constants
+# ============================================================
+
+one = 1.0
+zero = 0.0
+
+
+# ============================================================
+# Time conversion constants
+# ============================================================
+
+hour = 3600.0                      # One hour (s)
+day = 24.0 * hour                  # One day (s)
+
+
+# ============================================================
+# Numerical tolerance and missing-value indicator
+# ============================================================
+
+delt = 1.0e-8                      # Numerical tolerance
+undef = np.nan                     # Undefined or missing values
