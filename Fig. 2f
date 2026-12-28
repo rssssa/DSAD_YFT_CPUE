@@ -1,0 +1,1383 @@
+# -*- coding: utf-8 -*-
+"""
+Rossby wave-ray propagation and geopotential-height regression analysis.
+
+Scientific purpose
+------------------
+This script examines the atmospheric circulation response associated
+with the Drake Passage–Southwest Atlantic SST Dipole (DSAD).
+
+The analysis consists of:
+    1. Calculate annual-mean 500-hPa geopotential-height anomalies.
+    2. Regress geopotential-height anomalies onto the DSAD index.
+    3. Identify and filter Rossby wave rays using wavenumber and
+       propagation-speed criteria.
+    4. Calculate Rossby wave-ray fluxes.
+    5. Visualize the regression patterns and wave-ray propagation.
+
+Requirements
+------------
+numpy
+pandas
+xarray
+scipy
+netCDF4
+matplotlib
+cartopy
+
+Custom modules
+--------------
+Fun1_threshold.py
+Fun2_region_threshold.py
+Fun3_WRF_calculate.py
+
+All custom modules should be accessible through the Python environment.
+
+Author: Research reproducibility version
+"""
+
+# ============================================================
+# 1. Import packages
+# ============================================================
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+import matplotlib.pyplot as plt
+import matplotlib.path as mpath
+import matplotlib.patches as patches
+
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+import cartopy.mpl.ticker as ctk
+
+from cartopy.util import add_cyclic_point
+
+from scipy.stats import t as student_t
+
+from Fun1_threshold import threshold
+from Fun2_region_threshold import region_threshold
+from Fun3_WRF_calculate import WRF_calu
+
+
+# ============================================================
+# 2. User-defined configuration
+# ============================================================
+
+# ------------------------------------------------------------
+# 2.1 Input and output paths
+# ------------------------------------------------------------
+
+DATA_DIR = Path("./data")
+OUTPUT_DIR = Path("./results")
+
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+HGT_FILE = DATA_DIR / "hgt.nc"
+RAY_FILE = DATA_DIR / "out_windDSAD.nc"
+INDEX_FILE = DATA_DIR / "year_yft.csv"
+
+FIGURE_FILE = OUTPUT_DIR / "DSAD_Rossby_wave_rays.png"
+PDF_FILE = OUTPUT_DIR / "DSAD_Rossby_wave_rays.pdf"
+
+REGRESSION_FILE = OUTPUT_DIR / "DSAD_height_regression.npz"
+
+
+# ------------------------------------------------------------
+# 2.2 Temporal settings
+# ------------------------------------------------------------
+
+START_YEAR = 1970
+END_YEAR = 2021
+
+PRESSURE_LEVEL = 500
+
+GRAVITY = 9.80665
+
+INDEX_COLUMN = "Dipole"
+
+# Set to the actual year-column name in the CSV file.
+YEAR_COLUMN = "Year"
+
+
+# ------------------------------------------------------------
+# 2.3 Rossby wave-ray parameters
+# ------------------------------------------------------------
+
+EARTH_RADIUS = 6.371e6
+
+GRID_SPACING = 5
+
+TIME_STEP = 3600
+
+VELOCITY_THRESHOLD = 1500
+
+MIN_WAVENUMBER = 3
+MAX_WAVENUMBER = 7
+
+WAVENUMBER_THRESHOLD = 0.7
+
+CHECK_WAVENUMBER = False
+
+
+# ------------------------------------------------------------
+# 2.4 Ray-selection domain
+# ------------------------------------------------------------
+
+REGION_LON_MIN = -360
+REGION_LON_MAX = 360
+
+REGION_LAT_MIN = -55
+REGION_LAT_MAX = 90
+
+CUT_RAYS = False
+
+
+# ------------------------------------------------------------
+# 2.5 Map settings
+# ------------------------------------------------------------
+
+MAP_LEFT_LON = 280
+MAP_RIGHT_LON = 430
+
+MAP_BOTTOM_LAT = -65
+MAP_TOP_LAT = -25
+
+MAP_CENTRAL_LON = (
+    MAP_LEFT_LON + MAP_RIGHT_LON
+) / 2
+
+MAP_CENTRAL_LAT = (
+    MAP_BOTTOM_LAT + MAP_TOP_LAT
+) / 2
+
+
+# ------------------------------------------------------------
+# 2.6 Regression contour settings
+# ------------------------------------------------------------
+
+REGRESSION_LEVELS = [
+    -3.5, -1.5, -0.5,
+     0.5,  1.5,  3.5
+]
+
+SIGNIFICANCE_LEVEL = 0.05
+
+SHOW_SIGNIFICANCE = True
+
+# Optional stippling interval.
+STIPPLE_STEP = 8
+
+
+# ------------------------------------------------------------
+# 2.7 Figure settings
+# ------------------------------------------------------------
+
+FIGURE_SIZE = (8, 8)
+
+FIGURE_DPI = 500
+
+FONT_FAMILY = "Times New Roman"
+
+FONT_SIZE = 9
+
+QUIVER_SCALE = 18000
+
+QUIVER_REFERENCE = 800
+
+
+# ============================================================
+# 3. General utility functions
+# ============================================================
+
+def find_coordinate(ds, candidates):
+    """
+    Identify a coordinate name from a list of candidates.
+    """
+
+    for name in candidates:
+        if name in ds.coords or name in ds.dims:
+            return name
+
+    raise KeyError(
+        f"None of the coordinates were found: {candidates}"
+    )
+
+
+def validate_inputs():
+    """
+    Check whether the required input files exist.
+    """
+
+    required_files = [
+        HGT_FILE,
+        RAY_FILE,
+        INDEX_FILE
+    ]
+
+    missing_files = [
+        str(file)
+        for file in required_files
+        if not file.exists()
+    ]
+
+    if missing_files:
+        raise FileNotFoundError(
+            "Missing input files:\n" +
+            "\n".join(missing_files)
+        )
+
+
+def load_annual_index():
+    """
+    Load the annual DSAD index and align it with the analysis period.
+
+    The CSV file must contain the DSAD index and, preferably,
+    an explicit year column.
+    """
+
+    data = pd.read_csv(INDEX_FILE)
+
+    if INDEX_COLUMN not in data.columns:
+        raise KeyError(
+            f"Index column '{INDEX_COLUMN}' not found."
+        )
+
+    if YEAR_COLUMN in data.columns:
+
+        data[YEAR_COLUMN] = pd.to_numeric(
+            data[YEAR_COLUMN],
+            errors="coerce"
+        )
+
+        data = data.dropna(subset=[YEAR_COLUMN])
+
+        data[YEAR_COLUMN] = (
+            data[YEAR_COLUMN].astype(int)
+        )
+
+        data = data.set_index(YEAR_COLUMN)
+
+    else:
+
+        expected_years = np.arange(
+            START_YEAR,
+            END_YEAR + 1
+        )
+
+        if len(data) != len(expected_years):
+            raise ValueError(
+                "The CSV file has no year column, and its "
+                "number of rows does not match the analysis period."
+            )
+
+        data.index = expected_years
+
+    data[INDEX_COLUMN] = pd.to_numeric(
+        data[INDEX_COLUMN],
+        errors="coerce"
+    )
+
+    data = data.loc[
+        START_YEAR:END_YEAR,
+        INDEX_COLUMN
+    ]
+
+    if data.index.duplicated().any():
+        raise ValueError(
+            "Duplicate years were detected in the index file."
+        )
+
+    expected_years = pd.Index(
+        np.arange(START_YEAR, END_YEAR + 1)
+    )
+
+    data = data.reindex(expected_years)
+
+    if data.isna().any():
+        raise ValueError(
+            "Missing or invalid DSAD index values were detected."
+        )
+
+    return data
+
+
+# ============================================================
+# 4. Calculate annual-mean geopotential-height anomalies
+# ============================================================
+
+def calculate_height_anomalies():
+    """
+    Calculate annual-mean 500-hPa geopotential-height anomalies.
+
+    ERA5 geopotential is converted into geopotential height
+    by dividing by gravitational acceleration.
+
+    The annual climatological mean over the analysis period
+    is removed at each grid point.
+    """
+
+    print("\nLoading geopotential data...")
+
+    with xr.open_dataset(HGT_FILE) as ds:
+
+        if "z" not in ds.data_vars:
+            raise KeyError(
+                "The geopotential variable 'z' was not found."
+            )
+
+        time_name = find_coordinate(
+            ds,
+            ["valid_time", "time"]
+        )
+
+        level_name = find_coordinate(
+            ds,
+            ["pressure_level", "level"]
+        )
+
+        lon_name = find_coordinate(
+            ds,
+            ["longitude", "lon"]
+        )
+
+        lat_name = find_coordinate(
+            ds,
+            ["latitude", "lat"]
+        )
+
+        height = ds["z"]
+
+        # Select the required pressure level.
+        height = height.sel(
+            {level_name: PRESSURE_LEVEL}
+        )
+
+        # Handle the optional ERA5 expver dimension.
+        if "expver" in height.dims:
+
+            height = height.isel(
+                expver=0
+            )
+
+        # Select the analysis period.
+        height = height.sel(
+            {
+                time_name: slice(
+                    f"{START_YEAR}-01-01",
+                    f"{END_YEAR}-12-31 23:59:59"
+                )
+            }
+        )
+
+        # Rename coordinates for consistent processing.
+        rename_dict = {}
+
+        if time_name != "time":
+            rename_dict[time_name] = "time"
+
+        if lon_name != "longitude":
+            rename_dict[lon_name] = "longitude"
+
+        if lat_name != "latitude":
+            rename_dict[lat_name] = "latitude"
+
+        height = height.rename(rename_dict)
+
+        # Convert geopotential to geopotential height.
+        height = height / GRAVITY
+
+        # Calculate annual means.
+        annual_height = height.resample(
+            time="YS"
+        ).mean(
+            dim="time",
+            skipna=True
+        )
+
+        # Retain complete calendar years only.
+        expected_years = np.arange(
+            START_YEAR,
+            END_YEAR + 1
+        )
+
+        annual_height = annual_height.sel(
+            time=annual_height.time.dt.year.isin(
+                expected_years
+            )
+        )
+
+        actual_years = (
+            annual_height.time.dt.year.values
+        )
+
+        if not np.array_equal(
+            actual_years,
+            expected_years
+        ):
+            raise ValueError(
+                "The annual height data do not cover "
+                "the complete analysis period."
+            )
+
+        # Calculate annual-mean anomalies.
+        height_anomaly = (
+            annual_height -
+            annual_height.mean(dim="time")
+        )
+
+        height_anomaly = height_anomaly.load()
+
+    height_data = height_anomaly.values
+
+    latitudes = height_anomaly.latitude.values
+    longitudes = height_anomaly.longitude.values
+
+    if height_data.shape[0] != len(expected_years):
+        raise ValueError(
+            "Unexpected annual height data dimension."
+        )
+
+    print(
+        "Annual height data shape:",
+        height_data.shape
+    )
+
+    print(
+        f"Analysis period: {START_YEAR}-{END_YEAR}"
+    )
+
+    return (
+        height_data,
+        latitudes,
+        longitudes,
+        expected_years
+    )
+
+
+# ============================================================
+# 5. Grid-point linear regression
+# ============================================================
+
+def calculate_grid_regression(index, field):
+    """
+    Perform vectorized grid-point linear regression.
+
+    Model:
+        Y(t, lat, lon) = intercept + slope * X(t)
+
+    Returns
+    -------
+    slope : ndarray
+        Regression slope.
+
+    correlation : ndarray
+        Pearson correlation coefficient.
+
+    p_value : ndarray
+        Two-sided p-value.
+    """
+
+    x = np.asarray(
+        index,
+        dtype=float
+    )
+
+    y = np.asarray(
+        field,
+        dtype=float
+    )
+
+    if y.shape[0] != len(x):
+        raise ValueError(
+            "The index and field have different time dimensions."
+        )
+
+    x3 = x.reshape(
+        (-1,) + (1,) * (y.ndim - 1)
+    )
+
+    valid = (
+        np.isfinite(y) &
+        np.isfinite(x3)
+    )
+
+    n = valid.sum(axis=0)
+
+    x_sum = np.sum(
+        np.where(valid, x3, 0.0),
+        axis=0
+    )
+
+    y_sum = np.sum(
+        np.where(valid, y, 0.0),
+        axis=0
+    )
+
+    x_mean = np.divide(
+        x_sum,
+        n,
+        out=np.full_like(x_sum, np.nan),
+        where=n > 0
+    )
+
+    y_mean = np.divide(
+        y_sum,
+        n,
+        out=np.full_like(y_sum, np.nan),
+        where=n > 0
+    )
+
+    dx = np.where(
+        valid,
+        x3 - x_mean,
+        0.0
+    )
+
+    dy = np.where(
+        valid,
+        y - y_mean,
+        0.0
+    )
+
+    covariance = np.sum(
+        dx * dy,
+        axis=0
+    )
+
+    x_variance = np.sum(
+        dx ** 2,
+        axis=0
+    )
+
+    y_variance = np.sum(
+        dy ** 2,
+        axis=0
+    )
+
+    slope = np.divide(
+        covariance,
+        x_variance,
+        out=np.full_like(
+            covariance,
+            np.nan,
+            dtype=float
+        ),
+        where=x_variance > 0
+    )
+
+    correlation = np.divide(
+        covariance,
+        np.sqrt(x_variance * y_variance),
+        out=np.full_like(
+            covariance,
+            np.nan,
+            dtype=float
+        ),
+        where=(
+            (x_variance > 0) &
+            (y_variance > 0)
+        )
+    )
+
+    correlation = np.clip(
+        correlation,
+        -1.0,
+        1.0
+    )
+
+    degrees_of_freedom = n - 2
+
+    t_statistic = np.divide(
+        correlation * np.sqrt(
+            degrees_of_freedom
+        ),
+        np.sqrt(
+            np.maximum(
+                1.0 - correlation ** 2,
+                0.0
+            )
+        ),
+        out=np.full_like(
+            correlation,
+            np.nan
+        ),
+        where=(
+            (degrees_of_freedom > 0) &
+            (np.abs(correlation) < 1.0)
+        )
+    )
+
+    p_value = 2.0 * student_t.sf(
+        np.abs(t_statistic),
+        degrees_of_freedom
+    )
+
+    # Handle perfect correlations.
+    perfect = (
+        (np.abs(correlation) == 1.0) &
+        (degrees_of_freedom > 0)
+    )
+
+    p_value[perfect] = 0.0
+
+    p_value[n < 3] = np.nan
+
+    return slope, correlation, p_value
+
+
+# ============================================================
+# 6. Load Rossby wave-ray data
+# ============================================================
+
+def load_ray_data():
+    """
+    Load the Rossby wave-ray propagation data.
+    """
+
+    print("\nLoading Rossby wave-ray data...")
+
+    with xr.open_dataset(RAY_FILE) as ds:
+
+        required_variables = [
+            "rlon",
+            "rlat",
+            "rzwn",
+            "rmwn"
+        ]
+
+        for name in required_variables:
+
+            if name not in ds.variables:
+                raise KeyError(
+                    f"Variable '{name}' not found in ray file."
+                )
+
+        rlon = ds["rlon"].values.squeeze()
+        rlat = ds["rlat"].values.squeeze()
+
+        rzwn = ds["rzwn"].values.squeeze()
+        rmwn = ds["rmwn"].values.squeeze()
+
+    if not (
+        rlon.shape == rlat.shape ==
+        rzwn.shape == rmwn.shape
+    ):
+        raise ValueError(
+            "The four ray variables have inconsistent shapes."
+        )
+
+    print(
+        "Ray data shape:",
+        rlon.shape
+    )
+
+    return rlon, rlat, rzwn, rmwn
+
+
+# ============================================================
+# 7. Rossby wave-ray filtering
+# ============================================================
+
+def filter_wave_rays(
+    rlon,
+    rlat,
+    rzwn,
+    rmwn
+):
+    """
+    Apply wavenumber, propagation-speed and regional filters.
+    """
+
+    print("\nFiltering Rossby wave rays...")
+
+    convergence_distance = np.array([
+        np.deg2rad(1) * EARTH_RADIUS
+    ])
+
+    # Step 1: Wavenumber and propagation-speed filtering.
+    rlon_filtered, rlat_filtered = threshold(
+        rlon,
+        rlat,
+        MIN_WAVENUMBER,
+        MAX_WAVENUMBER,
+        convergence_distance,
+        TIME_STEP,
+        VELOCITY_THRESHOLD,
+        rzwn=rzwn,
+        rmwn=rmwn,
+        wn_threshold=WAVENUMBER_THRESHOLD,
+        check_wn=CHECK_WAVENUMBER
+    )
+
+    rlon_filtered = np.where(
+        rlon_filtered == 999,
+        np.nan,
+        rlon_filtered
+    )
+
+    rlat_filtered = np.where(
+        rlat_filtered == 999,
+        np.nan,
+        rlat_filtered
+    )
+
+    # Step 2: Regional filtering.
+    rlon_selected, rlat_selected, entered_count, multi_entry_count = (
+        region_threshold(
+            REGION_LON_MIN,
+            REGION_LON_MAX,
+            REGION_LAT_MIN,
+            REGION_LAT_MAX,
+            rlon_filtered,
+            rlat_filtered,
+            MIN_WAVENUMBER,
+            MAX_WAVENUMBER,
+            cut=CUT_RAYS
+        )
+    )
+
+    rlon_selected = np.where(
+        rlon_selected == 999,
+        np.nan,
+        rlon_selected
+    )
+
+    rlat_selected = np.where(
+        rlat_selected == 999,
+        np.nan,
+        rlat_selected
+    )
+
+    print(
+        "Number of rays entering the selected region:",
+        entered_count
+    )
+
+    print(
+        "Number of multiple-entry rays:",
+        multi_entry_count
+    )
+
+    return rlon_selected, rlat_selected
+
+
+# ============================================================
+# 8. Calculate Rossby wave-ray flux
+# ============================================================
+
+def calculate_wave_flux(
+    rlon_selected,
+    rlat_selected
+):
+    """
+    Calculate the Rossby wave-ray flux field.
+    """
+
+    print("\nCalculating Rossby wave-ray flux...")
+
+    convergence_distance = np.array([
+        np.deg2rad(1) * EARTH_RADIUS
+    ])
+
+    wave_u, wave_v, ray_count = WRF_calu(
+        rlon_selected,
+        rlat_selected,
+        EARTH_RADIUS,
+        GRID_SPACING,
+        convergence_distance,
+        TIME_STEP
+    )
+
+    wave_u = np.asarray(wave_u)
+    wave_v = np.asarray(wave_v)
+
+    ray_count = np.asarray(ray_count)
+
+    if wave_u.shape != wave_v.shape:
+        raise ValueError(
+            "The zonal and meridional flux arrays "
+            "have different dimensions."
+        )
+
+    # Expected grid coordinates.
+    ray_longitudes = np.arange(
+        0,
+        721,
+        GRID_SPACING
+    )
+
+    ray_latitudes = np.arange(
+        -90,
+        91,
+        GRID_SPACING
+    )
+
+    expected_shape = (
+        len(ray_longitudes),
+        len(ray_latitudes)
+    )
+
+    if wave_u.shape != expected_shape:
+        raise ValueError(
+            f"Unexpected flux shape: {wave_u.shape}; "
+            f"expected: {expected_shape}. "
+            "Check the output orientation of WRF_calu."
+        )
+
+    wave_magnitude = np.hypot(
+        wave_u,
+        wave_v
+    )
+
+    print(
+        "Wave-flux field shape:",
+        wave_u.shape
+    )
+
+    return (
+        wave_u,
+        wave_v,
+        wave_magnitude,
+        ray_count,
+        ray_longitudes,
+        ray_latitudes
+    )
+
+
+# ============================================================
+# 9. Visualization
+# ============================================================
+
+def plot_results(
+    slope,
+    correlation,
+    p_value,
+    latitudes,
+    longitudes,
+    wave_u,
+    wave_v,
+    ray_longitudes,
+    ray_latitudes
+):
+    """
+    Plot geopotential-height regression and Rossby wave-ray flux.
+    """
+
+    print("\nGenerating the figure...")
+
+    plt.rcParams.update({
+
+        "font.family": FONT_FAMILY,
+
+        "font.size": FONT_SIZE,
+
+        "axes.linewidth": 0.8,
+
+        "xtick.direction": "out",
+
+        "ytick.direction": "out",
+
+        "savefig.dpi": FIGURE_DPI,
+
+        "figure.dpi": FIGURE_DPI,
+
+        "pdf.fonttype": 42,
+
+        "ps.fonttype": 42
+    })
+
+    # --------------------------------------------------------
+    # 9.1 Add a cyclic longitude point
+    # --------------------------------------------------------
+
+    slope_cyclic, lon_cyclic = add_cyclic_point(
+        slope,
+        coord=longitudes,
+        axis=-1
+    )
+
+    p_cyclic, _ = add_cyclic_point(
+        p_value,
+        coord=longitudes,
+        axis=-1
+    )
+
+    # --------------------------------------------------------
+    # 9.2 Define the map projection
+    # --------------------------------------------------------
+
+    projection = ccrs.NearsidePerspective(
+        central_longitude=MAP_CENTRAL_LON,
+        central_latitude=MAP_CENTRAL_LAT
+    )
+
+    geographic_projection = ccrs.PlateCarree()
+
+    fig = plt.figure(
+        figsize=FIGURE_SIZE,
+        dpi=FIGURE_DPI
+    )
+
+    ax = fig.add_axes(
+        [0.12, 0.12, 0.76, 0.76],
+        projection=projection
+    )
+
+    # --------------------------------------------------------
+    # 9.3 Define the map boundary
+    # --------------------------------------------------------
+
+    boundary = mpath.Path([
+
+        [MAP_LEFT_LON, MAP_BOTTOM_LAT],
+
+        [MAP_RIGHT_LON, MAP_BOTTOM_LAT],
+
+        [MAP_RIGHT_LON, MAP_TOP_LAT],
+
+        [MAP_LEFT_LON, MAP_TOP_LAT],
+
+        [MAP_LEFT_LON, MAP_BOTTOM_LAT]
+
+    ]).interpolated(30)
+
+    projection_transform = (
+        geographic_projection._as_mpl_transform(ax)
+        - ax.transData
+    )
+
+    boundary_projected = (
+        projection_transform.transform_path(boundary)
+    )
+
+    ax.set_boundary(boundary_projected)
+
+    ax.set_xlim(
+        boundary_projected.vertices[:, 0].min(),
+        boundary_projected.vertices[:, 0].max()
+    )
+
+    ax.set_ylim(
+        boundary_projected.vertices[:, 1].min(),
+        boundary_projected.vertices[:, 1].max()
+    )
+
+    # --------------------------------------------------------
+    # 9.4 Add geographical features
+    # --------------------------------------------------------
+
+    ax.add_feature(
+        cfeature.COASTLINE.with_scale("110m"),
+        linewidth=0.6,
+        edgecolor="gray",
+        zorder=5
+    )
+
+    # --------------------------------------------------------
+    # 9.5 Add longitude and latitude gridlines
+    # --------------------------------------------------------
+
+    gridlines = ax.gridlines(
+        crs=geographic_projection,
+        draw_labels=True,
+        x_inline=False,
+        y_inline=False,
+        linestyle="--",
+        linewidth=0.3,
+        color="gray",
+        alpha=0.6,
+        zorder=1
+    )
+
+    gridlines.top_labels = False
+    gridlines.right_labels = False
+    gridlines.rotate_labels = False
+
+    gridlines.xlocator = ctk.LongitudeLocator(
+        20
+    )
+
+    gridlines.ylocator = ctk.LatitudeLocator(
+        10
+    )
+
+    gridlines.xformatter = ctk.LongitudeFormatter(
+        zero_direction_label=True
+    )
+
+    gridlines.yformatter = ctk.LatitudeFormatter()
+
+    gridlines.xlabel_style = {
+        "size": 8
+    }
+
+    gridlines.ylabel_style = {
+        "size": 8
+    }
+
+    # --------------------------------------------------------
+    # 9.6 Plot geopotential-height regression contours
+    # --------------------------------------------------------
+
+    contour_colors = [
+
+        "black" if level < 0 else "firebrick"
+
+        for level in REGRESSION_LEVELS
+    ]
+
+    contour_linestyles = [
+
+        "dashed" if level < 0 else "solid"
+
+        for level in REGRESSION_LEVELS
+    ]
+
+    contour = ax.contour(
+
+        lon_cyclic,
+
+        latitudes,
+
+        slope_cyclic,
+
+        levels=REGRESSION_LEVELS,
+
+        colors=contour_colors,
+
+        linestyles=contour_linestyles,
+
+        linewidths=1.2,
+
+        transform=geographic_projection,
+
+        zorder=4
+    )
+
+    ax.clabel(
+        contour,
+        inline=True,
+        fontsize=8,
+        fmt="%.1f",
+        colors="dimgray"
+    )
+
+    # --------------------------------------------------------
+    # 9.7 Plot statistically significant regions
+    # --------------------------------------------------------
+
+    if SHOW_SIGNIFICANCE:
+
+        significant = (
+            p_cyclic < SIGNIFICANCE_LEVEL
+        )
+
+        lon_grid, lat_grid = np.meshgrid(
+            lon_cyclic,
+            latitudes
+        )
+
+        # Use stippling to indicate statistical significance.
+        ax.scatter(
+
+            lon_grid[
+                ::STIPPLE_STEP,
+                ::STIPPLE_STEP
+            ][
+                significant[
+                    ::STIPPLE_STEP,
+                    ::STIPPLE_STEP
+                ]
+            ],
+
+            lat_grid[
+                ::STIPPLE_STEP,
+                ::STIPPLE_STEP
+            ][
+                significant[
+                    ::STIPPLE_STEP,
+                    ::STIPPLE_STEP
+                ]
+            ],
+
+            s=1.0,
+
+            color="dimgray",
+
+            alpha=0.65,
+
+            transform=geographic_projection,
+
+            zorder=3
+        )
+
+    # --------------------------------------------------------
+    # 9.8 Plot Rossby wave-ray flux vectors
+    # --------------------------------------------------------
+
+    ray_lon_grid, ray_lat_grid = np.meshgrid(
+
+        ray_longitudes,
+
+        ray_latitudes,
+
+        indexing="ij"
+    )
+
+    quiver = ax.quiver(
+
+        ray_lon_grid,
+
+        ray_lat_grid,
+
+        wave_u,
+
+        wave_v,
+
+        color="darkblue",
+
+        scale=QUIVER_SCALE,
+
+        width=0.003,
+
+        headwidth=5,
+
+        headlength=7,
+
+        transform=geographic_projection,
+
+        zorder=12
+    )
+
+    ax.quiverkey(
+
+        quiver,
+
+        0.90,
+
+        0.92,
+
+        QUIVER_REFERENCE,
+
+        f"{QUIVER_REFERENCE} m/s",
+
+        coordinates="axes",
+
+        fontproperties={
+            "size": 9
+        },
+
+        labelpos="N",
+
+        labelsep=0.05
+
+    )
+
+    # --------------------------------------------------------
+    # 9.9 Add the study-region rectangle
+    # --------------------------------------------------------
+
+    study_region = patches.Rectangle(
+
+        (300, -55),
+
+        30,
+
+        20,
+
+        linewidth=1.3,
+
+        linestyle="-",
+
+        edgecolor="royalblue",
+
+        facecolor="none",
+
+        transform=geographic_projection,
+
+        zorder=20
+
+    )
+
+    ax.add_patch(
+        study_region
+    )
+
+    # --------------------------------------------------------
+    # 9.10 Add title
+    # --------------------------------------------------------
+
+    ax.set_title(
+
+        "Geopotential-height response and Rossby wave-ray flux",
+
+        fontsize=10,
+
+        pad=12
+
+    )
+
+    # --------------------------------------------------------
+    # 9.11 Save figures
+    # --------------------------------------------------------
+
+    fig.savefig(
+
+        FIGURE_FILE,
+
+        dpi=FIGURE_DPI,
+
+        bbox_inches="tight",
+
+        facecolor="white"
+
+    )
+
+    fig.savefig(
+
+        PDF_FILE,
+
+        bbox_inches="tight",
+
+        facecolor="white"
+
+    )
+
+    plt.show()
+
+    print("Figure saved:")
+    print(FIGURE_FILE)
+    print(PDF_FILE)
+
+
+# ============================================================
+# 10. Main analysis
+# ============================================================
+
+def main():
+
+    print("=" * 65)
+    print("DSAD-related atmospheric circulation and Rossby wave analysis")
+    print("=" * 65)
+
+    # Step 1: Validate input files.
+    validate_inputs()
+
+    # Step 2: Load the annual DSAD index.
+    dsad_index = load_annual_index()
+
+    # Step 3: Calculate annual geopotential-height anomalies.
+    (
+        height_anomaly,
+        latitudes,
+        longitudes,
+        years
+    ) = calculate_height_anomalies()
+
+    # Step 4: Perform grid-point regression.
+    print("\nCalculating grid-point regression...")
+
+    slope, correlation, p_value = (
+        calculate_grid_regression(
+            dsad_index.values,
+            height_anomaly
+        )
+    )
+
+    # Step 5: Save regression results.
+    np.savez_compressed(
+
+        REGRESSION_FILE,
+
+        slope=slope,
+
+        correlation=correlation,
+
+        p_value=p_value,
+
+        latitude=latitudes,
+
+        longitude=longitudes,
+
+        years=years,
+
+        dsad_index=dsad_index.values
+
+    )
+
+    print(
+        "Regression results saved:",
+        REGRESSION_FILE
+    )
+
+    print(
+        "Number of significant grid points:",
+        np.sum(p_value < SIGNIFICANCE_LEVEL)
+    )
+
+    print(
+        "Total valid grid points:",
+        np.sum(np.isfinite(p_value))
+    )
+
+    # Step 6: Load Rossby wave-ray data.
+    rlon, rlat, rzwn, rmwn = load_ray_data()
+
+    # Step 7: Filter Rossby wave rays.
+    rlon_selected, rlat_selected = filter_wave_rays(
+        rlon,
+        rlat,
+        rzwn,
+        rmwn
+    )
+
+    # Step 8: Calculate wave-ray flux.
+    (
+        wave_u,
+        wave_v,
+        wave_magnitude,
+        ray_count,
+        ray_longitudes,
+        ray_latitudes
+    ) = calculate_wave_flux(
+        rlon_selected,
+        rlat_selected
+    )
+
+    # Step 9: Plot the results.
+    plot_results(
+
+        slope,
+
+        correlation,
+
+        p_value,
+
+        latitudes,
+
+        longitudes,
+
+        wave_u,
+
+        wave_v,
+
+        ray_longitudes,
+
+        ray_latitudes
+
+    )
+
+    print("\nAnalysis completed successfully.")
+
+
+# ============================================================
+# 11. Execute
+# ============================================================
+
+if __name__ == "__main__":
+
+    main()
