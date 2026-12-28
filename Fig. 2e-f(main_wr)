@@ -1,0 +1,699 @@
+# -*- coding: utf-8 -*-
+"""
+main_wr, from https://github.com/yinan-codes/Rossby-wave-ray-tracing
+Two-dimensional Rossby wave-ray tracing model.
+Description
+-----------
+This script provides the main driver for the two-dimensional wave-ray
+tracing model. Its configuration and computational sequence follow
+the corresponding Fortran real2d_hnf program.
+
+Computational procedure
+-----------------------
+1. Initialize the wave-ray tracing model.
+2. Load the basic-state wind fields.
+3. Calculate basic-state diagnostic variables.
+4. Save the basic-state diagnostics.
+5. Specify the initial zonal wavenumbers.
+6. Define the initial source matrix.
+7. Initialize ray information.
+8. Perform numerical ray tracing.
+9. Save the ray-tracing results.
+10. Release allocated resources.
+
+Dependencies
+------------
+NumPy
+The local model modules:
+    constants.py
+    wr.py
+    bs.py
+    rkf45.py
+
+Notes
+-----
+This script is the main driver of the model. The numerical algorithms
+implemented in the model modules are not modified here.
+
+Before running the model, update the file paths and model parameters
+in the USER CONFIGURATION section.
+"""
+
+from pathlib import Path
+import logging
+
+import numpy as np
+
+
+# =============================================================================
+# 1. User configuration
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Input and output files
+# ---------------------------------------------------------------------------
+
+INPUT_WIND_FILE = Path(
+    r"PATH_TO_INPUT_WIND_FILE.nc"
+)
+
+BASIC_STATE_OUTPUT_FILE = Path(
+    r"PATH_TO_BASIC_STATE_OUTPUT_FILE.nc"
+)
+
+RAY_OUTPUT_FILE = Path(
+    r"PATH_TO_RAY_TRACING_OUTPUT_FILE.nc"
+)
+
+
+# ---------------------------------------------------------------------------
+# Basic model parameters
+# ---------------------------------------------------------------------------
+
+MODEL_PARAMETERS = {
+
+    # Wave frequency
+    "freq": 0.0,
+
+    # Basic-state grid dimensions
+    "mm": 1441,
+    "nn": 721,
+
+    # Initial source matrix
+    "SW_lon": 300.0,
+    "SW_lat": -55.0,
+    "dlon": 3.0,
+    "dlat": 3.0,
+    "nnx": 11,
+    "nny": 7,
+
+    # Initial zonal wavenumbers
+    "zwn": np.array(
+        [1., 2., 3., 4., 5., 6., 7.],
+        dtype=np.float64
+    ),
+
+    # Numerical integration settings
+    "tstep": 1.0,       # Integration time step (hours)
+    "ttotal": 30.0,     # Total integration time (days)
+
+    # Numerical methods
+    "mode": "numpy",
+    "root_method": "numpy",
+    "inte_method": "",
+
+    # Basic-state settings
+    "xcyclic": True,
+
+    # Data precision
+    "read_dtype": "float32",
+    "cal_dtype": "float64",
+
+    # Adaptive integration parameters
+    "rtol": 1.0e-6,
+    "atol": 1.0e-6,
+    "MinStepFactor": 1.0e-3,
+}
+
+
+# =============================================================================
+# 2. Logging configuration
+# =============================================================================
+
+def configure_logging():
+    """Configure the logging system."""
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S"
+    )
+
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# 3. Parameter validation
+# =============================================================================
+
+def validate_parameters(parameters):
+    """
+    Validate the model configuration before calculation.
+
+    Parameters
+    ----------
+    parameters : dict
+        Model configuration dictionary.
+
+    Raises
+    ------
+    ValueError
+        If any required model parameter is invalid.
+    """
+
+    required_parameters = [
+        "freq",
+        "mm",
+        "nn",
+        "SW_lon",
+        "SW_lat",
+        "dlon",
+        "dlat",
+        "nnx",
+        "nny",
+        "zwn",
+        "tstep",
+        "ttotal",
+        "mode",
+        "root_method",
+        "inte_method",
+        "xcyclic",
+        "read_dtype",
+        "cal_dtype",
+        "rtol",
+        "atol",
+        "MinStepFactor",
+    ]
+
+    missing_parameters = [
+        name for name in required_parameters
+        if name not in parameters
+    ]
+
+    if missing_parameters:
+        raise KeyError(
+            "Missing model parameters: "
+            f"{missing_parameters}"
+        )
+
+    # Grid dimensions
+    if parameters["mm"] <= 1 or parameters["nn"] <= 1:
+        raise ValueError(
+            "Both mm and nn must be greater than 1."
+        )
+
+    # Source matrix dimensions
+    if parameters["nnx"] <= 0 or parameters["nny"] <= 0:
+        raise ValueError(
+            "nnx and nny must be positive integers."
+        )
+
+    # Initial zonal wavenumbers
+    zwn = np.asarray(
+        parameters["zwn"],
+        dtype=np.float64
+    )
+
+    if zwn.ndim != 1 or zwn.size == 0:
+        raise ValueError(
+            "zwn must be a non-empty one-dimensional array."
+        )
+
+    if not np.all(np.isfinite(zwn)):
+        raise ValueError(
+            "All zonal wavenumbers must be finite."
+        )
+
+    if np.any(zwn <= 0):
+        raise ValueError(
+            "All zonal wavenumbers must be positive."
+        )
+
+    # Integration settings
+    if parameters["tstep"] <= 0:
+        raise ValueError(
+            "The integration time step must be positive."
+        )
+
+    if parameters["ttotal"] <= 0:
+        raise ValueError(
+            "The total integration time must be positive."
+        )
+
+    # Numerical tolerances
+    if parameters["rtol"] <= 0 or parameters["atol"] <= 0:
+        raise ValueError(
+            "rtol and atol must be positive."
+        )
+
+    if not 0 < parameters["MinStepFactor"] <= 1:
+        raise ValueError(
+            "MinStepFactor must be in the interval (0, 1]."
+        )
+
+    # Physical and geometric parameters
+    numeric_parameters = [
+        "freq",
+        "SW_lon",
+        "SW_lat",
+        "dlon",
+        "dlat",
+    ]
+
+    for name in numeric_parameters:
+        if not np.isfinite(parameters[name]):
+            raise ValueError(
+                f"Parameter '{name}' must be finite."
+            )
+
+    if parameters["dlon"] <= 0 or parameters["dlat"] <= 0:
+        raise ValueError(
+            "dlon and dlat must be positive."
+        )
+
+    # Validate numerical data types
+    try:
+        np.dtype(parameters["read_dtype"])
+        np.dtype(parameters["cal_dtype"])
+    except TypeError as error:
+        raise ValueError(
+            "Invalid read_dtype or cal_dtype."
+        ) from error
+
+    # Update the number of initial zonal wavenumbers.
+    parameters["zwn"] = zwn
+    parameters["nzwn"] = zwn.size
+
+    return parameters
+
+
+# =============================================================================
+# 4. File and directory validation
+# =============================================================================
+
+def prepare_file_paths(
+    input_file,
+    basic_state_output,
+    ray_output
+):
+    """
+    Validate file paths and create output directories.
+
+    Parameters
+    ----------
+    input_file : pathlib.Path
+        Input basic-state wind file.
+    basic_state_output : pathlib.Path
+        Output file for basic-state diagnostics.
+    ray_output : pathlib.Path
+        Output file for ray-tracing results.
+    """
+
+    input_file = Path(input_file)
+    basic_state_output = Path(basic_state_output)
+    ray_output = Path(ray_output)
+
+    if not input_file.is_file():
+        raise FileNotFoundError(
+            f"Input wind file does not exist: {input_file}"
+        )
+
+    if basic_state_output.resolve() == input_file.resolve():
+        raise ValueError(
+            "The basic-state output file must not overwrite "
+            "the input wind file."
+        )
+
+    if ray_output.resolve() == input_file.resolve():
+        raise ValueError(
+            "The ray-tracing output file must not overwrite "
+            "the input wind file."
+        )
+
+    if basic_state_output.resolve() == ray_output.resolve():
+        raise ValueError(
+            "The two output files must have different paths."
+        )
+
+    basic_state_output.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    ray_output.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    return input_file, basic_state_output, ray_output
+
+
+# =============================================================================
+# 5. Main wave-ray tracing function
+# =============================================================================
+
+def real2d_hnf(
+    nzwn,
+    mm,
+    nn,
+    freq,
+    zwn,
+    inputuv,
+    ncfile,
+    bsfile,
+    SW_lon,
+    SW_lat,
+    dlon,
+    dlat,
+    nnx,
+    nny,
+    mode,
+    tstep,
+    ttotal,
+    xcyclic,
+    root_method,
+    read_dtype,
+    cal_dtype,
+    inte_method,
+    atol,
+    rtol,
+    MinStepFactor
+):
+    """
+    Execute the two-dimensional Rossby wave-ray tracing model.
+
+    Parameters
+    ----------
+    nzwn : int
+        Number of initial zonal wavenumbers.
+
+    mm, nn : int
+        Number of grid points in the zonal and meridional directions.
+
+    freq : float
+        Wave frequency.
+
+    zwn : ndarray
+        Initial zonal wavenumbers.
+
+    inputuv : str
+        Input NetCDF file containing the basic-state wind fields.
+
+    ncfile : str
+        Output NetCDF file for ray-tracing results.
+
+    bsfile : str
+        Output NetCDF file for basic-state diagnostic variables.
+
+    SW_lon, SW_lat : float
+        Longitude and latitude of the initial source-matrix center.
+
+    dlon, dlat : float
+        Longitude and latitude spacing of the source matrix.
+
+    nnx, nny : int
+        Number of source points in the zonal and meridional directions.
+
+    mode : str
+        Computational mode.
+
+    tstep : float
+        Integration time step in hours.
+
+    ttotal : float
+        Total integration time in days.
+
+    xcyclic : bool
+        Whether the zonal boundary is cyclic.
+
+    root_method : str
+        Method used to solve the dispersion-relation roots.
+
+    read_dtype, cal_dtype : str
+        Data types for reading and numerical calculations.
+
+    inte_method : str
+        Numerical integration method.
+
+    atol, rtol : float
+        Absolute and relative integration tolerances.
+
+    MinStepFactor : float
+        Minimum integration-step factor.
+
+    Notes
+    -----
+    The computational sequence follows the original Fortran
+    real2d_hnf main program.
+    """
+
+    from constants import hour, day
+    from wr import WR
+
+    logger.info("Initializing the wave-ray tracing model.")
+
+    nsource = nnx * nny
+
+    # -----------------------------------------------------------------------
+    # 5.1 Initialize the wave-ray tracing model
+    # -----------------------------------------------------------------------
+
+    wr_model = WR(
+        nzwn,
+        nsource,
+        tstep * hour,
+        ttotal * day,
+        freq,
+        nx=mm,
+        ny=nn,
+        read_dtype=read_dtype,
+        cal_dtype=cal_dtype,
+        rtol=rtol,
+        atol=atol,
+        ncfile=inputuv,
+        MinStepFactor=MinStepFactor
+    )
+
+    try:
+
+        # -------------------------------------------------------------------
+        # 5.2 Load the basic-state wind fields
+        # -------------------------------------------------------------------
+
+        logger.info("Loading the basic-state wind fields.")
+
+        wr_model.bs.loadbs_ncfile(inputuv)
+
+        # -------------------------------------------------------------------
+        # 5.3 Calculate basic-state diagnostic variables
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Calculating basic-state diagnostic variables."
+        )
+
+        wr_model.bs.ready(
+            xcyclic=xcyclic
+        )
+
+        # -------------------------------------------------------------------
+        # 5.4 Save basic-state diagnostic variables
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Saving basic-state diagnostic variables."
+        )
+
+        wr_model.bs.output(bsfile)
+
+        # -------------------------------------------------------------------
+        # 5.5 Set initial zonal wavenumbers
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Setting initial zonal wavenumbers."
+        )
+
+        wr_model.set_zwn(zwn)
+
+        # -------------------------------------------------------------------
+        # 5.6 Construct the initial source matrix
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Constructing the initial source matrix."
+        )
+
+        wr_model.set_source_matrix(
+            SW_lon,
+            SW_lat,
+            dlon,
+            dlat,
+            nnx,
+            nny
+        )
+
+        # -------------------------------------------------------------------
+        # 5.7 Initialize ray information
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Initializing wave-ray information."
+        )
+
+        wr_model.ray_info()
+
+        # -------------------------------------------------------------------
+        # 5.8 Perform wave-ray tracing
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Starting numerical wave-ray tracing."
+        )
+
+        wr_model.ray_run(
+            mode=mode,
+            root_method=root_method,
+            inte_method=inte_method
+        )
+
+        # -------------------------------------------------------------------
+        # 5.9 Save ray-tracing results
+        # -------------------------------------------------------------------
+
+        logger.info(
+            "Saving ray-tracing results."
+        )
+
+        wr_model.output(ncfile)
+
+        logger.info(
+            "Wave-ray tracing completed successfully."
+        )
+
+    finally:
+
+        # -------------------------------------------------------------------
+        # 5.10 Release allocated resources
+        # -------------------------------------------------------------------
+
+        if hasattr(wr_model, "clean"):
+            logger.info(
+                "Releasing allocated model resources."
+            )
+            wr_model.clean()
+
+
+# =============================================================================
+# 6. Main program
+# =============================================================================
+
+def main():
+    """Run the two-dimensional wave-ray tracing model."""
+
+    configure_logging()
+
+    logger.info("=" * 65)
+    logger.info("Two-dimensional Rossby wave-ray tracing model")
+    logger.info("=" * 65)
+
+    # -----------------------------------------------------------------------
+    # 6.1 Validate model parameters
+    # -----------------------------------------------------------------------
+
+    parameters = validate_parameters(
+        MODEL_PARAMETERS.copy()
+    )
+
+    # -----------------------------------------------------------------------
+    # 6.2 Validate input and output paths
+    # -----------------------------------------------------------------------
+
+    input_file, basic_state_output, ray_output = (
+        prepare_file_paths(
+            INPUT_WIND_FILE,
+            BASIC_STATE_OUTPUT_FILE,
+            RAY_OUTPUT_FILE
+        )
+    )
+
+    # -----------------------------------------------------------------------
+    # 6.3 Display model configuration
+    # -----------------------------------------------------------------------
+
+    logger.info("Input wind file: %s", input_file)
+    logger.info(
+        "Basic-state output file: %s",
+        basic_state_output
+    )
+    logger.info(
+        "Ray-tracing output file: %s",
+        ray_output
+    )
+
+    logger.info(
+        "Basic-state grid dimensions: %d x %d",
+        parameters["mm"],
+        parameters["nn"]
+    )
+
+    logger.info(
+        "Number of initial source points: %d",
+        parameters["nnx"] * parameters["nny"]
+    )
+
+    logger.info(
+        "Initial zonal wavenumbers: %s",
+        parameters["zwn"].tolist()
+    )
+
+    logger.info(
+        "Integration time step: %s hours",
+        parameters["tstep"]
+    )
+
+    logger.info(
+        "Total integration time: %s days",
+        parameters["ttotal"]
+    )
+
+    # -----------------------------------------------------------------------
+    # 6.4 Execute the wave-ray tracing model
+    # -----------------------------------------------------------------------
+
+    real2d_hnf(
+        nzwn=parameters["nzwn"],
+        mm=parameters["mm"],
+        nn=parameters["nn"],
+        freq=parameters["freq"],
+        zwn=parameters["zwn"],
+        inputuv=str(input_file),
+        ncfile=str(ray_output),
+        bsfile=str(basic_state_output),
+        SW_lon=parameters["SW_lon"],
+        SW_lat=parameters["SW_lat"],
+        dlon=parameters["dlon"],
+        dlat=parameters["dlat"],
+        nnx=parameters["nnx"],
+        nny=parameters["nny"],
+        mode=parameters["mode"],
+        tstep=parameters["tstep"],
+        ttotal=parameters["ttotal"],
+        xcyclic=parameters["xcyclic"],
+        root_method=parameters["root_method"],
+        read_dtype=parameters["read_dtype"],
+        cal_dtype=parameters["cal_dtype"],
+        inte_method=parameters["inte_method"],
+        atol=parameters["atol"],
+        rtol=parameters["rtol"],
+        MinStepFactor=parameters["MinStepFactor"]
+    )
+
+    # -----------------------------------------------------------------------
+    # 6.5 Final status
+    # -----------------------------------------------------------------------
+
+    logger.info("=" * 65)
+    logger.info("All calculations completed.")
+    logger.info("Basic-state output: %s", basic_state_output)
+    logger.info("Ray-tracing output: %s", ray_output)
+    logger.info("=" * 65)
+
+
+# =============================================================================
+# 7. Execute the program
+# =============================================================================
+
+if __name__ == "__main__":
+    main()
