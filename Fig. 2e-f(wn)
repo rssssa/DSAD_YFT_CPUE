@@ -1,0 +1,620 @@
+# -*- coding: utf-8 -*-
+"""
+wn.py, Wave-number and group-velocity calculation module, from https://github.com/yinan-codes/Rossby-wave-ray-tracing
+
+This module provides:
+    1. The WN class for calculating meridional wavenumbers.
+    2. Group-velocity calculations for individual grid points.
+    3. Vectorized group-velocity calculations for multiple points.
+    4. Optional spatial filling of missing values.
+
+The implementation is designed to be compatible with the BS module
+and the corresponding Fortran implementation.
+"""
+
+import numpy as np
+from scipy.ndimage import uniform_filter
+
+from bs import BS, cal_ky
+
+
+class WN:
+    """
+    Calculate meridional wavenumbers and group velocities.
+
+    This class corresponds to the Fortran type(wn).
+
+    Parameters
+    ----------
+    nx : int
+        Number of longitude grid points.
+    ny : int
+        Number of latitude grid points.
+    nzwn : int
+        Number of prescribed zonal wavenumbers.
+    freq : float, optional
+        Wave frequency in rad s-1. The default is 0.0,
+        corresponding to stationary waves.
+
+    Attributes
+    ----------
+    bs : BS
+        Basic-state flow object.
+    nzwn : int
+        Number of prescribed zonal wavenumbers.
+    freq : float
+        Wave frequency.
+    zwn : ndarray, shape (nzwn,)
+        Prescribed zonal wavenumbers.
+    mwn : ndarray, shape (nx, ny, nzwn, 3)
+        Meridional wavenumber solutions.
+    rootnum : ndarray, shape (nx, ny, nzwn)
+        Number of real meridional wavenumber roots.
+    ug, vg : ndarray, shape (nx, ny, nzwn, 3)
+        Zonal and meridional group velocities.
+    """
+
+    def __init__(self, nx, ny, nzwn, freq=0.0):
+
+        self.bs = BS(nx, ny)
+
+        self.nzwn = int(nzwn)
+        self.freq = 0.0 if freq is None else float(freq)
+
+        self.zwn = np.zeros(self.nzwn, dtype=float)
+
+        self.mwn = np.zeros(
+            (nx, ny, self.nzwn, 3),
+            dtype=float
+        )
+
+        self.rootnum = np.zeros(
+            (nx, ny, self.nzwn),
+            dtype=int
+        )
+
+        self.ug = np.zeros(
+            (nx, ny, self.nzwn, 3),
+            dtype=float
+        )
+
+        self.vg = np.zeros(
+            (nx, ny, self.nzwn, 3),
+            dtype=float
+        )
+
+    def set_zwn(self, zwn_array):
+        """
+        Set the prescribed zonal wavenumbers.
+
+        Parameters
+        ----------
+        zwn_array : array_like
+            One-dimensional array containing exactly nzwn values.
+        """
+
+        zwn_array = np.asarray(zwn_array, dtype=float)
+
+        if zwn_array.ndim != 1:
+            raise ValueError(
+                "zwn_array must be a one-dimensional array."
+            )
+
+        if len(zwn_array) != self.nzwn:
+            raise ValueError(
+                "The length of zwn_array must equal nzwn."
+            )
+
+        self.zwn[:] = zwn_array
+
+    def set_freq(self, freq):
+        """
+        Set the wave frequency.
+
+        Parameters
+        ----------
+        freq : float
+            Wave frequency in rad s-1.
+        """
+
+        self.freq = float(freq)
+
+    def cal_wave(self):
+        """
+        Calculate meridional wavenumbers and group velocities.
+
+        The calculation is performed independently at each grid point
+        and for each prescribed zonal wavenumber.
+
+        The corresponding basic-state fields and their derivatives
+        are first transformed to Mercator coordinates.
+        """
+
+        nx = self.bs.nlon
+        ny = self.bs.nlat
+
+        for ix in range(nx):
+            for iy in range(ny):
+
+                result = self.bs.cal_bs_mercator_point(
+                    self.bs.lon[ix],
+                    self.bs.lat[iy]
+                )
+
+                if result is not None:
+                    self._solve_at_grid_point(ix, iy, result)
+
+    def _solve_at_grid_point(self, ix, iy, result):
+        """
+        Calculate wavenumber roots and group velocities at one grid point.
+
+        Parameters
+        ----------
+        ix, iy : int
+            Longitude and latitude grid indices.
+        result : tuple
+            Mercator-transformed basic-state fields returned by
+            BS.cal_bs_mercator_point().
+        """
+
+        (
+            fmu,
+            fmv,
+            _,
+            _,
+            _,
+            _,
+            fmqx,
+            fmqy,
+            *_rest
+        ) = result
+
+        for k, kz in enumerate(self.zwn):
+
+            m_list, n_roots = cal_ky(
+                fmu,
+                fmv,
+                fmqx,
+                fmqy,
+                self.freq,
+                kz
+            )
+
+            self.rootnum[ix, iy, k] = n_roots
+
+            for ir, m_val in enumerate(m_list):
+
+                self.mwn[ix, iy, k, ir] = m_val
+
+                if np.isfinite(m_val):
+
+                    ug_value, vg_value = cal_ugvg(
+                        fmu,
+                        fmv,
+                        fmqx,
+                        fmqy,
+                        kz,
+                        m_val
+                    )
+
+                    self.ug[ix, iy, k, ir] = ug_value
+                    self.vg[ix, iy, k, ir] = vg_value
+
+                else:
+                    # Preserve missing values throughout subsequent
+                    # ray integration.
+                    self.ug[ix, iy, k, ir] = np.nan
+                    self.vg[ix, iy, k, ir] = np.nan
+
+    @staticmethod
+    def fast_fill_nan(arr, size=3):
+        """
+        Replace NaN values using the mean of valid neighboring values.
+
+        A uniform filter is applied to the data and its validity mask.
+        The ratio of the two filtered fields gives the local mean.
+
+        Parameters
+        ----------
+        arr : ndarray
+            Input array.
+        size : int or tuple, optional
+            Neighborhood size used by the uniform filter.
+            The default is 3.
+
+        Returns
+        -------
+        ndarray
+            Array with missing values replaced by local means.
+
+        Notes
+        -----
+        Periodic boundary conditions are applied in all dimensions
+        through mode='wrap'. This method is optional and is not
+        included in the default calculation workflow.
+        """
+
+        arr = np.asarray(arr, dtype=float)
+
+        mask = np.isnan(arr)
+
+        arr_copy = np.where(mask, 0.0, arr)
+        weight = (~mask).astype(float)
+
+        arr_sum = uniform_filter(
+            arr_copy,
+            size=size,
+            mode="wrap"
+        )
+
+        weight_sum = uniform_filter(
+            weight,
+            size=size,
+            mode="wrap"
+        )
+
+        filled = arr.copy()
+
+        valid_neighbors = weight_sum > 0.0
+
+        fill_mask = mask & valid_neighbors
+
+        filled[fill_mask] = (
+            arr_sum[fill_mask] / weight_sum[fill_mask]
+        )
+
+        return filled
+
+    def postprocess(self):
+        """
+        Optionally fill missing values in wavenumbers and group velocities.
+
+        This method is not included in the default calculation workflow
+        to maintain consistency with the original Fortran implementation.
+        """
+
+        self.ug = self.fast_fill_nan(self.ug)
+        self.vg = self.fast_fill_nan(self.vg)
+        self.mwn = self.fast_fill_nan(self.mwn)
+
+    @staticmethod
+    def fill_nan_by_local_mean(field, ix, iy, fallback=np.nan):
+        """
+        Calculate the local mean around a grid point.
+
+        Parameters
+        ----------
+        field : ndarray, shape (nlon, nlat)
+            Two-dimensional input field.
+        ix, iy : int
+            Grid indices.
+        fallback : float, optional
+            Value returned when no valid neighboring values exist.
+            The default is NaN.
+
+        Returns
+        -------
+        float
+            Mean of valid values within the surrounding 3 x 3 window.
+        """
+
+        nx, ny = field.shape
+
+        i_start = max(ix - 1, 0)
+        i_end = min(ix + 2, nx)
+
+        j_start = max(iy - 1, 0)
+        j_end = min(iy + 2, ny)
+
+        window = field[
+            i_start:i_end,
+            j_start:j_end
+        ]
+
+        valid_values = window[np.isfinite(window)]
+
+        if valid_values.size > 0:
+            return np.mean(valid_values)
+
+        return fallback
+
+    def clean(self):
+        """
+        Release arrays associated with the WN and BS objects.
+        """
+
+        self.bs.clean()
+
+        del self.mwn
+        del self.rootnum
+        del self.ug
+        del self.vg
+
+
+def cal_ugvg_original(fu, fv, fqx, fqy, zwn, mwn):
+    """
+    Calculate group velocities at a single grid point.
+
+    Parameters
+    ----------
+    fu, fv : float
+        Zonal and meridional background winds in Mercator coordinates.
+    fqx, fqy : float
+        Zonal and meridional derivatives of absolute vorticity
+        in Mercator coordinates.
+    zwn, mwn : float
+        Dimensionless zonal and meridional wavenumbers,
+        respectively, corresponding to kR and mR.
+
+    Returns
+    -------
+    ug, vg : float
+        Zonal and meridional group velocities in m s-1.
+
+    Notes
+    -----
+    This function calculates group velocities at a single point.
+    Spatial interpolation or smoothing is not performed here.
+    """
+
+    if (
+        zwn == 0.0
+        or not np.isfinite(mwn)
+        or not np.isfinite(fu)
+        or not np.isfinite(fv)
+        or not np.isfinite(fqx)
+        or not np.isfinite(fqy)
+    ):
+        return np.nan, np.nan
+
+    kap = mwn / zwn
+
+    kap2 = kap * kap
+    kap1 = 1.0 + kap2
+
+    kk = zwn ** 2 * kap1
+    denom = kk * kap1
+
+    ug = fu + (
+        (1.0 - kap2) * fqy - 2.0 * kap * fqx
+    ) / denom
+
+    vg = fv + (
+        2.0 * kap * fqy + (1.0 - kap2) * fqx
+    ) / denom
+
+    return ug, vg
+
+
+def cal_ugvg_numpy(
+    fu,
+    fv,
+    fqx,
+    fqy,
+    zwn,
+    mwn,
+    min_val=1e-10
+):
+    """
+    Calculate group velocities for multiple points using NumPy.
+
+    Parameters
+    ----------
+    fu, fv, fqx, fqy : ndarray, shape (npoints,)
+        Background winds and absolute-vorticity derivatives.
+    zwn : float
+        Dimensionless zonal wavenumber.
+    mwn : ndarray, shape (nroots, npoints)
+        Dimensionless meridional wavenumbers.
+    min_val : float, optional
+        Reserved for compatibility with previous implementations.
+        No denominator threshold is applied in this version.
+
+    Returns
+    -------
+    ug, vg : ndarray, shape (nroots, npoints)
+        Zonal and meridional group velocities.
+
+    Notes
+    -----
+    Invalid input values are assigned NaN.
+    """
+
+    mwn = np.asarray(mwn, dtype=float)
+
+    fu = np.asarray(fu, dtype=float)
+    fv = np.asarray(fv, dtype=float)
+    fqx = np.asarray(fqx, dtype=float)
+    fqy = np.asarray(fqy, dtype=float)
+
+    if zwn == 0.0:
+        return (
+            np.full(mwn.shape, np.nan, dtype=float),
+            np.full(mwn.shape, np.nan, dtype=float)
+        )
+
+    valid = (
+        np.isfinite(mwn)
+        & np.isfinite(fu)[None, :]
+        & np.isfinite(fv)[None, :]
+        & np.isfinite(fqx)[None, :]
+        & np.isfinite(fqy)[None, :]
+    )
+
+    kap1 = zwn * zwn - mwn * mwn
+    kap2 = 2.0 * zwn * mwn
+    kk2 = zwn * zwn + mwn * mwn
+
+    denom = kk2 ** 2
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ug = (
+            fu[None, :]
+            + (kap1 * fqy[None, :] - kap2 * fqx[None, :])
+            / denom
+        )
+
+        vg = (
+            fv[None, :]
+            + (kap1 * fqx[None, :] + kap2 * fqy[None, :])
+            / denom
+        )
+
+    valid &= np.isfinite(denom) & (denom > 0.0)
+
+    ug[~valid] = np.nan
+    vg[~valid] = np.nan
+
+    return ug, vg
+
+
+def core_cal_ugvg_extent(fu, fv, fqx, fqy, zwn, mwn):
+    """
+    Calculate group velocities using the original ratio-based formula.
+
+    Parameters
+    ----------
+    fu, fv, fqx, fqy, zwn, mwn : ndarray
+        Broadcast-compatible input arrays.
+
+    Returns
+    -------
+    ug, vg, denom : ndarray
+        Zonal group velocity, meridional group velocity,
+        and the denominator used in the calculation.
+    """
+
+    kap = mwn / zwn
+
+    kap2 = kap * kap
+    kap1 = 1.0 + kap2
+
+    kk = zwn * zwn * kap1
+    denom = kk * kap1
+
+    ug = fu + (
+        (1.0 - kap2) * fqy - 2.0 * kap * fqx
+    ) / denom
+
+    vg = fv + (
+        2.0 * kap * fqy + (1.0 - kap2) * fqx
+    ) / denom
+
+    return ug, vg, denom
+
+
+def cal_ugvg_extent(
+    fu,
+    fv,
+    fqx,
+    fqy,
+    zwn_,
+    mwn
+):
+    """
+    Calculate group velocities for extended multidimensional arrays.
+
+    Parameters
+    ----------
+    fu, fv, fqx, fqy, zwn_, mwn : ndarray
+        Broadcast-compatible arrays, typically with dimensions
+        (nroots, nsources, nwaves).
+
+    Returns
+    -------
+    ug, vg : ndarray
+        Zonal and meridional group velocities.
+
+    Notes
+    -----
+    The original ratio-based formulation is retained to maintain
+    consistency with the previous implementation.
+    """
+
+    valid = (
+        np.isfinite(mwn)
+        & np.isfinite(fu)
+        & np.isfinite(fv)
+        & np.isfinite(fqx)
+        & np.isfinite(fqy)
+        & np.isfinite(zwn_)
+    )
+
+    zwn = np.asarray(zwn_, dtype=float).copy()
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ug, vg, denom = core_cal_ugvg_extent(
+            fu,
+            fv,
+            fqx,
+            fqy,
+            zwn,
+            mwn
+        )
+
+    valid &= np.isfinite(denom) & (denom > 0.0)
+
+    ug[~valid] = np.nan
+    vg[~valid] = np.nan
+
+    return ug, vg
+
+
+def cal_ugvg(
+    fu,
+    fv,
+    fqx,
+    fqy,
+    zwn,
+    mwn,
+    mode="original"
+):
+    """
+    Select the group-velocity calculation method.
+
+    Parameters
+    ----------
+    fu, fv, fqx, fqy : float or ndarray
+        Background flow and absolute-vorticity derivatives.
+    zwn : float or ndarray
+        Zonal wavenumber.
+    mwn : float or ndarray
+        Meridional wavenumber.
+    mode : {'original', 'numpy', 'extent'}, optional
+        Calculation method.
+
+    Returns
+    -------
+    ug, vg : float or ndarray
+        Zonal and meridional group velocities.
+
+    Raises
+    ------
+    ValueError
+        If an unsupported calculation mode is specified.
+    """
+
+    if mode == "original":
+
+        return cal_ugvg_original(
+            fu, fv, fqx, fqy, zwn, mwn
+        )
+
+    elif mode == "numpy":
+
+        return cal_ugvg_numpy(
+            fu, fv, fqx, fqy, zwn, mwn
+        )
+
+    elif mode == "extent":
+
+        return cal_ugvg_extent(
+            fu, fv, fqx, fqy, zwn, mwn
+        )
+
+    else:
+
+        raise ValueError(
+            "Unsupported group-velocity calculation mode: "
+            f"{mode!r}. Choose from 'original', 'numpy', and 'extent'."
+        )
