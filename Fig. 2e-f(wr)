@@ -1,0 +1,1222 @@
+# -*- coding: utf-8 -*-
+"""
+wr.py, from https://github.com/yinan-codes/Rossby-wave-ray-tracing
+=====
+
+Rossby wave ray-tracing module.
+
+This module implements barotropic Rossby wave ray tracing based on
+the Hamiltonian formulation. It provides routines for ray initialization,
+local wavenumber and group-velocity calculations, wave-amplitude evolution
+under the WKB approximation, numerical time integration, and NetCDF output.
+
+The implementation supports conventional ray-by-ray calculations,
+vectorized NumPy calculations, and adaptive RK45 integration.
+
+Dependencies
+------------
+numpy, numba, netCDF4
+constants.py, bs.py, wn.py, rkf45.py
+
+Notes
+-----
+Angular coordinates are represented internally in radians. Ray positions
+and diagnostic fields are stored with dimensions
+(time, root, source, zonal_wavenumber).
+"""
+
+import sys
+
+import numpy as np
+import numba as nb
+from netCDF4 import Dataset
+
+from constants import day, hour, rad2deg, rearth, undef, deg2rad, pi
+from bs import BS, cal_ky
+from wn import cal_ugvg
+from rkf45 import RK45
+
+
+# Numba compilation options.
+NB_OPTIONS = {
+    "nopython": True,
+    "cache": False,
+}
+
+
+def progress_bar(current, total, bar_length=50):
+    """Display a simple progress bar."""
+    if total <= 0:
+        return
+
+    percent = float(current) / total
+    arrow = "=" * max(0, int(round(percent * bar_length)) - 1) + ">"
+    spaces = " " * max(0, bar_length - len(arrow))
+
+    sys.stdout.write(
+        f"\rProgress: [{arrow + spaces}] {int(round(percent * 100))}%"
+    )
+    sys.stdout.flush()
+
+
+# Numba signatures for the vectorized ray-equation kernel.
+signature1 = (
+    r"Tuple((" + r"f8[:,:,:]," * 7 + r"))"
+    + r"(f8[:]," + r"f8[:,:,:]," * 16 + r")"
+)
+signature2 = (
+    r"Tuple((" + r"f4[:,:,:]," * 7 + r"))"
+    + r"(f4[:]," + r"f4[:,:,:]," * 16 + r")"
+)
+
+
+@nb.jit([signature1], **NB_OPTIONS)
+def core_diffun(
+    freq, kx, ky, amp,
+    fmu, fmv, fmux, fmuy, fmvx, fmvy,
+    ug, vg, fmqxx, fmqxy, fmqyx, fmqyy, lat
+):
+    """
+    Evaluate the vectorized right-hand side of the ray equations.
+
+    Parameters
+    ----------
+    freq : array-like
+        Wave frequency.
+    kx, ky : ndarray
+        Zonal and meridional wavenumbers.
+    amp : ndarray
+        Wave amplitude.
+    fmu, fmv : ndarray
+        Components of the background flow in the transformed coordinate
+        system.
+    fmux, fmuy, fmvx, fmvy : ndarray
+        First-order spatial derivatives of the background-flow components.
+    ug, vg : ndarray
+        Zonal and meridional group velocities.
+    fmqxx, fmqxy, fmqyx, fmqyy : ndarray
+        Second-order derivatives required by the ray equations.
+    lat : ndarray
+        Latitude in radians.
+
+    Returns
+    -------
+    tuple of ndarray
+        Time tendencies of longitude, latitude, zonal wavenumber,
+        meridional wavenumber, amplitude, and the two group-velocity
+        diagnostic variables.
+    """
+    ps = freq / kx
+    up = fmu - ps
+
+    kap = ky / kx
+    kap2 = kap * kap
+    kap1 = 1.0 + kap**2
+    kk = kx**2 * kap1
+
+    # Wavenumber tendencies in Hamiltonian form.
+    dzwn = -kx * (
+        (fmux + kap * fmvx) + (kap * fmqxx - fmqyx) / kk
+    )
+    dmwn = -kx * (
+        (fmuy + kap * fmvy) + (kap * fmqxy - fmqyy) / kk
+    )
+
+    # Wave-amplitude tendency based on WKB energy conservation.
+    damp1 = (
+        2.0 * (fmux + fmvy + kap * (fmvx + fmuy)) / kap1
+    )
+    damp2 = (
+        2.0 * (kap * (fmqxx - fmqyy) + (kap2 - 1.0) * fmqxy)
+        / (kk * kap1)
+    )
+    damp3 = -2.0 * np.sin(lat) * fmv
+    damp = damp1 + damp2 + damp3
+
+    # Ray-position tendencies.
+    dlon = ug.copy()
+    dlat = vg * np.cos(lat)
+    dkx = dzwn
+    dky = dmwn
+    damp_dt = damp * amp
+
+    # Convert spatial tendencies to angular tendencies using Earth's radius.
+    dlon /= rearth
+    dlat /= rearth
+    dkx /= rearth
+    dky /= rearth
+    damp_dt /= rearth
+
+    # Retain group velocities as diagnostic tendencies.
+    dug = ug.copy()
+    dvg = vg.copy()
+
+    return dlon, dlat, dkx, dky, damp_dt, dug, dvg
+
+
+sign1 = (
+    "f8[:,:,:,:](f8[:,:,:,:],f8[:,:,:,:],f8[:,:,:,:],"
+    "f8[:,:,:,:],f8[:,:,:,:],f8[:])"
+)
+sign2 = (
+    "f4[:,:,:,:](f4[:,:,:,:],f4[:,:,:,:],f4[:,:,:,:],"
+    "f4[:,:,:,:],f4[:,:,:,:],f4[:])"
+)
+
+
+@nb.jit([sign1], **NB_OPTIONS)
+def core_rk4_step(y, k1, k2, k3, k4, dt):
+    """Perform one vectorized fourth-order Runge-Kutta update."""
+    temp = y
+    ks = (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    temp[0:5] = y[0:5] + ks[0:5]
+    temp[5:] = ks[5:] / dt
+    return temp
+
+
+@nb.jit(
+    "f8[:,:,:](f8[:,:,:],f8[:,:,:],f8[:,:,:],f8[:,:,:])",
+    **NB_OPTIONS
+)
+def cal_dis(lon_curr, lat_curr, lon_prev, lat_prev):
+    """
+    Calculate the great-circle angular distance using the Haversine formula.
+
+    All input coordinates must be expressed in radians.
+    """
+    dlon = lon_curr - lon_prev
+    dlat = lat_curr - lat_prev
+
+    a = (
+        np.sin(dlat / 2.0)**2
+        + np.cos(lat_prev) * np.cos(lat_curr)
+        * np.sin(dlon / 2.0)**2
+    )
+
+    # Clipping limits round-off errors when the two points are very close
+    # or nearly antipodal.
+    a = np.minimum(1.0, np.maximum(0.0, a))
+    c = 2.0 * np.arctan2(np.sqrt(a), np.sqrt(1.0 - a))
+
+    return np.abs(c)
+
+
+class WR:
+    """
+    Rossby wave ray-tracing class.
+
+    Parameters
+    ----------
+    nzwn : int
+        Number of initial zonal wavenumbers.
+    nsource : int
+        Number of ray-source locations.
+    tstep : float, optional
+        Nominal integration time step in seconds.
+    ttotal : float, optional
+        Total integration period in seconds.
+    freq : float, optional
+        Wave frequency.
+    cal_dtype : str or dtype, optional
+        Data type used in calculations.
+    read_dtype : str or dtype, optional
+        Data type used when reading background fields.
+    rtol, atol : float, optional
+        Relative and absolute tolerances for adaptive integration.
+    cut_off : float, optional
+        Maximum permitted angular displacement per nominal time step,
+        expressed in degrees.
+    nx, ny : int, optional
+        Number of longitude and latitude grid points.
+    ncfile : str, optional
+        NetCDF file used to infer the background-grid dimensions.
+    MinStepFactor : float, optional
+        Factor used to define the minimum adaptive integration step.
+
+    Attributes
+    ----------
+    bs : BS
+        Background-state object.
+    zwn : ndarray
+        Initial zonal wavenumbers.
+    source_lon, source_lat : ndarray
+        Source coordinates in radians.
+    rlon, rlat : ndarray
+        Ray longitude and latitude.
+    rzwn, rmwn : ndarray
+        Local zonal and meridional wavenumbers.
+    ramp : ndarray
+        Wave amplitude along each ray.
+    rug, rvg : ndarray
+        Zonal and meridional group velocities.
+    """
+
+    def __init__(
+        self,
+        nzwn,
+        nsource,
+        tstep=1.0 * hour,
+        ttotal=20.0 * day,
+        freq=0,
+        cal_dtype="float64",
+        read_dtype="float32",
+        rtol=1e-6,
+        atol=1e-6,
+        cut_off=0.1,
+        nx=None,
+        ny=None,
+        ncfile=None,
+        MinStepFactor=1e-3,
+    ):
+        self.all_dtype = cal_dtype
+
+        if nx is None or ny is None:
+            if ncfile is None:
+                raise ValueError(
+                    "Specify both nx and ny, or provide a background NetCDF file."
+                )
+            ny, nx = self.get_defualt_nlon_and_nlat(ncfile)
+
+        self.bs = BS(nx, ny, read_dtype=read_dtype, cal_dtype=cal_dtype)
+
+        self.tstep = np.array([tstep], dtype=self.all_dtype)
+        self.ttotal = ttotal
+        self.freq = np.array([freq], dtype=self.all_dtype)
+
+        self.nzwn = nzwn
+        self.zwn = np.zeros(nzwn, dtype=self.all_dtype)
+
+        self.nsource = nsource
+        self.source_lon = np.zeros(nsource, dtype=self.all_dtype)
+        self.source_lat = np.zeros(nsource, dtype=self.all_dtype)
+
+        self.nt = int(self.ttotal / self.tstep[0]) + 1
+
+        # Array layout: (time, root, source, zonal_wavenumber).
+        # Three meridional-wavenumber roots are retained for each
+        # source and initial zonal wavenumber.
+        shape = (self.nt, 3, nsource, nzwn)
+
+        self.rlon = np.full(shape, undef, dtype=self.all_dtype)
+        self.rlat = np.full(shape, undef, dtype=self.all_dtype)
+        self.rzwn = np.full(shape, undef, dtype=self.all_dtype)
+        self.rmwn = np.full(shape, undef, dtype=self.all_dtype)
+        self.ramp = np.full(shape, undef, dtype=self.all_dtype)
+        self.rug = np.full(shape, undef, dtype=self.all_dtype)
+        self.rvg = np.full(shape, undef, dtype=self.all_dtype)
+
+        self.rtol = rtol
+        self.atol = atol
+        self.cut_off = cut_off * self.tstep / 3600.0
+        self.MinStepFactor = MinStepFactor
+
+    def get_defualt_nlon_and_nlat(self, ncfile):
+        """
+        Infer the background-grid dimensions from a NetCDF file.
+
+        Latitude and longitude coordinate variables are used when available.
+        Otherwise, the final two dimensions of the zonal-wind variable
+        are interpreted as latitude and longitude, respectively.
+        """
+        with Dataset(ncfile) as ds:
+            if "u" not in ds.variables:
+                raise KeyError("The background file does not contain variable 'u'.")
+
+            temp_u = np.asarray(ds.variables["u"][:], dtype=self.all_dtype)
+
+            lat_candidates = ["lat", "latitude", "Lat", "Latitude"]
+            lon_candidates = ["lon", "longitude", "Lon", "Longitude"]
+
+            lat_data = None
+            lon_data = None
+
+            for name in lat_candidates:
+                if name in ds.variables:
+                    lat_data = np.asarray(
+                        ds.variables[name][:], dtype=self.all_dtype
+                    )
+                    break
+
+            for name in lon_candidates:
+                if name in ds.variables:
+                    lon_data = np.asarray(
+                        ds.variables[name][:], dtype=self.all_dtype
+                    )
+                    break
+
+            if lat_data is None or lon_data is None:
+                nlat, nlon = temp_u.shape[-2], temp_u.shape[-1]
+                print(
+                    "Warning: coordinate variables were not found; "
+                    "using the final two dimensions of u as nlat and nlon."
+                )
+            else:
+                nlat = lat_data.shape[0]
+                nlon = lon_data.shape[0]
+
+        return nlat, nlon
+
+    def set_zwn(self, zwn_array):
+        """Set the initial zonal-wavenumber array."""
+        if len(zwn_array) != self.nzwn:
+            raise ValueError("The length of zwn_array must equal nzwn.")
+
+        self.zwn[:] = np.asarray(zwn_array, dtype=self.all_dtype)
+
+    def set_freq(self, freq):
+        """Set the wave frequency."""
+        self.freq = np.array([freq], dtype=self.all_dtype)
+
+    def set_source_array(self, lon_list, lat_list):
+        """
+        Set ray-source coordinates.
+
+        Parameters
+        ----------
+        lon_list, lat_list : array-like
+            Source longitudes and latitudes in degrees. They are converted
+            to radians before being stored.
+        """
+        if len(lon_list) != self.nsource or len(lat_list) != self.nsource:
+            raise ValueError("The source-coordinate arrays must have nsource elements.")
+
+        self.source_lon = (
+            np.asarray(lon_list, dtype=self.all_dtype) * deg2rad
+        )
+        self.source_lat = (
+            np.asarray(lat_list, dtype=self.all_dtype) * deg2rad
+        )
+
+    def set_source_matrix(self, SW_lon, SW_lat, dlon, dlat, nnx, nny):
+        """
+        Define ray sources on a regular longitude-latitude grid.
+
+        SW_lon and SW_lat specify the southwest corner in degrees;
+        dlon and dlat are grid intervals in degrees.
+        """
+        if nnx * nny != self.nsource:
+            raise ValueError(
+                "nsource must equal nnx * nny; the source-grid dimensions do not match."
+            )
+
+        if SW_lat + (nny - 1) * dlat > 89.0:
+            raise ValueError("The source latitude exceeds the permitted range.")
+
+        SW_lon = SW_lon % 360.0
+        idx = 0
+
+        for iy in range(nny):
+            for ix in range(nnx):
+                lon_deg = (SW_lon + ix * dlon) % 360.0
+                lat_deg = SW_lat + iy * dlat
+
+                self.source_lon[idx] = lon_deg * deg2rad
+                self.source_lat[idx] = lat_deg * deg2rad
+                idx += 1
+
+    def ray_info(self):
+        """Print the configuration of the ray-tracing experiment."""
+        print("=" * 78)
+        print("Rossby Wave Ray-Tracing Configuration")
+        print(f"Background grid (nlon x nlat): {self.bs.nlon} x {self.bs.nlat}")
+        print(f"Number of initial zonal wavenumbers: {self.nzwn}")
+        print("Initial zonal wavenumbers:")
+        print("    " + " ".join(f"{z:.1f}" for z in self.zwn))
+        print(f"Number of source locations: {self.nsource}")
+
+        for i in range(self.nsource):
+            lon_deg = self.source_lon[i] * rad2deg
+            lat_deg = self.source_lat[i] * rad2deg
+            print(f"    Source {i + 1}: {lon_deg:7.2f}, {lat_deg:7.2f}")
+
+        print(f"Time step (s): {self.tstep[0]:.1f}")
+        print(f"Total integration period (days): {self.ttotal / day:.1f}")
+        print(f"Number of output time steps: {self.nt}")
+        print("=" * 78)
+
+    def ray_initial_original(self):
+        """
+        Initialize rays using the conventional source-by-source procedure.
+
+        For each source and initial zonal wavenumber, the meridional
+        wavenumber roots are calculated and the initial group velocities
+        are evaluated.
+        """
+        idx0 = 0
+
+        for isrc in range(self.nsource):
+            for iz in range(self.nzwn):
+                for ir in range(3):
+                    self.rlon[idx0, ir, isrc, iz] = self.source_lon[isrc]
+                    self.rlat[idx0, ir, isrc, iz] = self.source_lat[isrc]
+
+            lon0 = self.source_lon[isrc]
+            lat0 = self.source_lat[isrc]
+            res = self.bs.cal_bs_mercator_point(lon0, lat0)
+
+            if res is None:
+                continue
+
+            (
+                fmu, fmv, fmux, fmuy, fmvx, fmvy,
+                fmqx, fmqy, fmqxx, fmqxy, fmqyx, fmqyy,
+                fmqxxx, fmxxy, fmqxyy, fmqyyy, fmqyxx, fmqyyx
+            ) = res
+
+            for iz in range(self.nzwn):
+                kz = self.zwn[iz]
+
+                for ir in range(3):
+                    self.rzwn[idx0, ir, isrc, iz] = kz
+
+                m_list, rootnum = cal_ky(
+                    fmu, fmv, fmqx, fmqy, self.freq, kz
+                )
+
+                for ir in range(3):
+                    m_val = m_list[ir]
+                    self.rmwn[idx0, ir, isrc, iz] = m_val
+                    self.ramp[idx0, ir, isrc, iz] = (
+                        1.0 if not np.isnan(m_val) else undef
+                    )
+
+                    if not np.isnan(m_val):
+                        ug0, vg0 = cal_ugvg(
+                            fmu, fmv, fmqx, fmqy, kz, m_val
+                        )
+
+                        if (
+                            np.isnan(ug0)
+                            or abs(self.rlat[idx0, ir, isrc, iz]) >= pi / 2
+                        ):
+                            self.bs.terminate_ray(
+                                self.rlon, self.rlat, self.ramp,
+                                self.rug, self.rvg, self.rzwn, self.rmwn,
+                                iz, isrc, ir, idx0
+                            )
+                            continue
+
+                        self.rug[idx0, ir, isrc, iz] = ug0
+                        self.rvg[idx0, ir, isrc, iz] = vg0
+                    else:
+                        self.rug[idx0, ir, isrc, iz] = undef
+                        self.rvg[idx0, ir, isrc, iz] = undef
+
+    def ray_initial_numpy(self, root_method="Fortran"):
+        """
+        Initialize all rays using vectorized NumPy operations.
+
+        The three meridional-wavenumber roots are calculated for each
+        initial zonal wavenumber. Non-propagating roots are represented
+        by NaN in the meridional wavenumber and amplitude arrays.
+        """
+        idx0 = 0
+
+        self.rlon[idx0, :, :, :] = self.source_lon[None, :, None]
+        self.rlat[idx0, :, :, :] = self.source_lat[None, :, None]
+
+        lon0 = self.source_lon[:]
+        lat0 = self.source_lat[:]
+
+        res = self.bs.cal_bs_mercator_point(
+            lon0, lat0, mode="numpy"
+        )
+        if res is None:
+            raise RuntimeError("Background-field interpolation failed at the source points.")
+
+        (
+            fmu, fmv, fmux, fmuy, fmvx, fmvy,
+            fmqx, fmqy, fmqxx, fmqxy, fmqyx, fmqyy,
+            fmqxxx, fmxxy, fmqxyy, fmqyyy, fmqyxx, fmqyyx
+        ) = res
+
+        self.rzwn[idx0, :, :, :] = self.zwn[None, None, :]
+
+        for iz in range(self.nzwn):
+            kz = self.zwn[iz]
+
+            m_list, rootnum = cal_ky(
+                fmu, fmv, fmqx, fmqy, self.freq, kz,
+                iz=iz, mode="numpy", root_method=root_method
+            )
+
+            m_val = np.transpose(m_list, (1, 0))
+            self.rmwn[idx0, :, :, iz] = m_val
+
+            self.ramp[idx0, :, :, iz] = 1.0
+            mask_nan = np.isnan(m_val)
+            self.ramp[idx0, :, :, iz][mask_nan] = np.nan
+
+            ug0, vg0 = cal_ugvg(
+                fmu, fmv, fmqx, fmqy, kz, m_val, mode="numpy"
+            )
+
+            self.rug[idx0, :, :, iz] = ug0
+            self.rvg[idx0, :, :, iz] = vg0
+
+    def load_init_from_precal_nc(self, ncfile):
+        """
+        Load pre-calculated initial conditions from a NetCDF file.
+
+        This method is intended for debugging and comparison with
+        initial conditions generated by an independent implementation.
+        """
+        with Dataset(ncfile) as ds:
+            names = ["rlon", "rlat", "rzwn", "rmwn", "ramp", "rug", "rvg"]
+
+            for name in names:
+                temp = np.asarray(
+                    ds.variables[name][:], dtype=self.all_dtype
+                )
+
+                if name in ("rlon", "rlat"):
+                    temp = temp / 180.0 * pi
+
+                temp[1:, :, :, :] = np.nan
+                temp[temp == 999.0] = np.nan
+                setattr(self, name, temp)
+
+    def ray_initial(self, mode="original", root_method="Fortran"):
+        """Initialize rays using the selected initialization method."""
+        if mode == "original":
+            self.ray_initial_original()
+        elif mode == "numpy":
+            self.ray_initial_numpy(root_method=root_method)
+        else:
+            raise ValueError(f"Unsupported initialization mode: {mode}")
+
+    def diffun_original(self, y):
+        """
+        Calculate the time derivatives of a single ray.
+
+        The state vector is
+        [longitude, latitude, kx, ky, amplitude, ug, vg].
+
+        Returns None when the ray cannot be continued.
+        """
+        lon, lat, kx, ky, amp = y[0], y[1], y[2], y[3], y[4]
+
+        if abs(lat) >= 0.5 * pi:
+            return None
+
+        res = self.bs.cal_bs_mercator_point(lon, lat)
+        if res is None:
+            return None
+
+        (
+            fmu, fmv, fmux, fmuy, fmvx, fmvy,
+            fmqx, fmqy, fmqxx, fmqxy, fmqyx, fmqyy,
+            fmqxxx, fmxxy, fmqxyy, fmqyyy, fmqyxx, fmqyyx
+        ) = res
+
+        if abs(ky) >= 100.0:
+            return None
+
+        zwn = kx
+        mwn = ky
+        ug, vg = cal_ugvg(fmu, fmv, fmqx, fmqy, zwn, mwn)
+
+        kap = ky / kx
+        kap2 = kap * kap
+        kap1 = 1.0 + kap**2
+        kk = kx**2 * kap1
+
+        dzwn = -kx * (
+            (fmux + kap * fmvx) + (kap * fmqxx - fmqyx) / kk
+        )
+        dmwn = -kx * (
+            (fmuy + kap * fmvy) + (kap * fmqxy - fmqyy) / kk
+        )
+
+        damp1 = (
+            2.0 * (fmux + fmvy + kap * (fmvx + fmuy)) / kap1
+        )
+        damp2 = (
+            2.0 * (kap * (fmqxx - fmqyy) + (kap2 - 1.0) * fmqxy)
+            / (kk * kap1)
+        )
+        damp3 = -2.0 * np.sin(lat) * fmv
+        damp = damp1 + damp2 + damp3
+
+        dlon = ug / rearth
+        dlat = vg * np.cos(lat) / rearth
+        dkx = dzwn / rearth
+        dky = dmwn / rearth
+        damp_dt = damp * amp / rearth
+
+        # Group-velocity tendencies are retained for compatibility with
+        # the seven-element state-vector implementation.
+        dug = ug / rearth
+        dvg = vg / rearth
+
+        return np.array(
+            [dlon, dlat, dkx, dky, damp_dt, dug, dvg],
+            dtype=float
+        )
+
+    def diffun_numpy(self, y):
+        """
+        Calculate ray-equation tendencies for an ensemble of rays.
+
+        Parameters
+        ----------
+        y : ndarray
+            State array with shape (5, root, source, zonal_wavenumber),
+            containing longitude, latitude, zonal wavenumber,
+            meridional wavenumber, and amplitude.
+
+        Returns
+        -------
+        derivs : ndarray
+            Tendencies of the five prognostic variables.
+        err_mask : ndarray of bool
+            True indicates a ray that has failed the validity criteria.
+        """
+        lon = y[0]
+        lat = y[1]
+        kx = y[2]
+        ky = y[3]
+        amp = y[4]
+
+        lat_fail = np.abs(lat) >= 0.5 * pi
+        ky_fail = np.abs(ky) >= 100.0
+        err_mask = lat_fail | ky_fail
+
+        ky_safe = ky.copy()
+        ky_safe[err_mask] = np.nan
+
+        flat_shape = lon.shape
+        lon_flat = lon.reshape(-1)
+        lat_flat = lat.reshape(-1)
+
+        res = self.bs.cal_bs_mercator_point(
+            lon_flat, lat_flat, mode="numpy"
+        )
+        if res is None:
+            raise RuntimeError("Background-field interpolation failed during ray integration.")
+
+        (
+            fmu, fmv, fmux, fmuy, fmvx, fmvy,
+            fmqx, fmqy, fmqxx, fmqxy, fmqyx, fmqyy,
+            *_
+        ) = res
+
+        fmu = fmu.reshape(flat_shape)
+        fmv = fmv.reshape(flat_shape)
+        fmux = fmux.reshape(flat_shape)
+        fmuy = fmuy.reshape(flat_shape)
+        fmvx = fmvx.reshape(flat_shape)
+        fmvy = fmvy.reshape(flat_shape)
+        fmqx = fmqx.reshape(flat_shape)
+        fmqy = fmqy.reshape(flat_shape)
+        fmqxx = fmqxx.reshape(flat_shape)
+        fmqxy = fmqxy.reshape(flat_shape)
+        fmqyx = fmqyx.reshape(flat_shape)
+        fmqyy = fmqyy.reshape(flat_shape)
+
+        ug, vg = cal_ugvg(
+            fmu, fmv, fmqx, fmqy, kx, ky_safe, mode="extent"
+        )
+
+        self._ug_last = ug
+        self._vg_last = vg
+        self._fu_last = fmu
+        self._fv_last = fmv
+
+        dlon, dlat, dkx, dky, damp_dt, dug, dvg = core_diffun(
+            self.freq, kx, ky_safe, amp,
+            fmu, fmv, fmux, fmuy, fmvx, fmvy,
+            ug, vg, fmqxx, fmqxy, fmqyx, fmqyy, lat
+        )
+
+        for arr in (dlon, dlat, dkx, dky, damp_dt):
+            arr[err_mask] = np.nan
+
+        derivs = np.array(
+            [dlon, dlat, dkx, dky, damp_dt],
+            dtype=self.all_dtype
+        )
+        return derivs, err_mask
+
+    def diffun(self, y, mode="original"):
+        """Dispatch to the selected ray-equation implementation."""
+        if mode == "original":
+            return self.diffun_original(y)
+        if mode == "numpy":
+            return self.diffun_numpy(y)
+        raise ValueError(f"Unsupported derivative mode: {mode}")
+
+    def rk4_step_original(self, y):
+        """Advance one ray by one classical fourth-order Runge-Kutta step."""
+        dt = self.tstep[0]
+
+        k1 = self.diffun(y)
+        if k1 is None:
+            return None
+
+        k2 = self.diffun(y + 0.5 * dt * k1)
+        if k2 is None:
+            return None
+
+        k3 = self.diffun(y + 0.5 * dt * k2)
+        if k3 is None:
+            return None
+
+        k4 = self.diffun(y + dt * k3)
+        if k4 is None:
+            return None
+
+        return y + (dt / 6.0) * (
+            k1 + 2.0 * k2 + 2.0 * k3 + k4
+        )
+
+    def rk4_step_numpy(self, y):
+        """
+        Advance an ensemble of rays by one vectorized RK4 step.
+
+        Rays that fail any of the four RK stages are not updated.
+        Group velocities are returned as RK4-weighted diagnostic averages.
+        """
+        dt = self.tstep[0]
+
+        k1, mask1 = self.diffun(y, mode="numpy")
+        ug1 = getattr(self, "_ug_last", None)
+        vg1 = getattr(self, "_vg_last", None)
+
+        y_next = y.copy()
+        shape = y[0].shape
+        ug_bar = np.full(shape, np.nan, dtype=self.all_dtype)
+        vg_bar = np.full(shape, np.nan, dtype=self.all_dtype)
+
+        valid1 = ~mask1
+        if np.any(valid1):
+            k2, mask2 = self.diffun(
+                y + 0.5 * dt * k1, mode="numpy"
+            )
+            ug2 = getattr(self, "_ug_last", None)
+            vg2 = getattr(self, "_vg_last", None)
+
+            k3, mask3 = self.diffun(
+                y + 0.5 * dt * k2, mode="numpy"
+            )
+            ug3 = getattr(self, "_ug_last", None)
+            vg3 = getattr(self, "_vg_last", None)
+
+            k4, mask4 = self.diffun(
+                y + dt * k3, mode="numpy"
+            )
+            ug4 = getattr(self, "_ug_last", None)
+            vg4 = getattr(self, "_vg_last", None)
+
+            valid_all = valid1 & (~mask2) & (~mask3) & (~mask4)
+
+            y_prop = y + (dt / 6.0) * (
+                k1 + 2.0 * k2 + 2.0 * k3 + k4
+            )
+
+            idx = np.where(valid_all)
+            y_next[(slice(None),) + idx] = y_prop[(slice(None),) + idx]
+
+            if all(
+                value is not None
+                for value in (ug1, ug2, ug3, ug4, vg1, vg2, vg3, vg4)
+            ):
+                ug_tmp = (ug1 + 2.0 * ug2 + 2.0 * ug3 + ug4) / 6.0
+                vg_tmp = (vg1 + 2.0 * vg2 + 2.0 * vg3 + vg4) / 6.0
+                ug_bar[idx] = ug_tmp[idx]
+                vg_bar[idx] = vg_tmp[idx]
+
+        return y_next, mask1, ug_bar, vg_bar
+
+    def rk4_step(self, y, mode="original"):
+        """Dispatch to the selected RK4 implementation."""
+        if mode == "original":
+            return self.rk4_step_original(y)
+        if mode == "numpy":
+            return self.rk4_step_numpy(y)
+        raise ValueError(f"Unsupported RK4 mode: {mode}")
+
+    def core_ray_run_original(self):
+        """Integrate rays individually using the conventional RK4 scheme."""
+        for isrc in range(self.nsource):
+            lon0_deg = self.rlon[0, 0, isrc, 0] * rad2deg
+            lat0_deg = self.rlat[0, 0, isrc, 0] * rad2deg
+            print(
+                f"Source {isrc + 1}: "
+                f"longitude={lon0_deg:.3f} deg, "
+                f"latitude={lat0_deg:.3f} deg"
+            )
+
+            for iz in range(self.nzwn):
+                for ir in range(3):
+                    if np.isnan(self.rmwn[0, ir, isrc, iz]):
+                        continue
+
+                    y = np.array(
+                        [
+                            self.rlon[0, ir, isrc, iz],
+                            self.rlat[0, ir, isrc, iz],
+                            self.rzwn[0, ir, isrc, iz],
+                            self.rmwn[0, ir, isrc, iz],
+                            self.ramp[0, ir, isrc, iz],
+                            self.rug[0, ir, isrc, iz],
+                            self.rvg[0, ir, isrc, iz],
+                        ],
+                        dtype=float
+                    )
+
+                    for it in range(self.nt - 1):
+                        result = self.rk4_step(y)
+
+                        if (
+                            result is None
+                            or np.isnan(result).any()
+                            or abs(result[1]) >= pi / 2
+                        ):
+                            self.bs.terminate_ray(
+                                self.rlon, self.rlat, self.ramp,
+                                self.rug, self.rvg, self.rzwn, self.rmwn,
+                                iz, isrc, ir, it
+                            )
+                            break
+
+                        lon_new, lat_new = result[0], result[1]
+                        kx_new, ky_new = result[2], result[3]
+
+                        res = self.bs.cal_bs_mercator_point(
+                            lon_new, lat_new
+                        )
+                        if res is None:
+                            self.bs.terminate_ray(
+                                self.rlon, self.rlat, self.ramp,
+                                self.rug, self.rvg, self.rzwn, self.rmwn,
+                                iz, isrc, ir, it
+                            )
+                            break
+
+                        (
+                            fmu, fmv, fmux, fmuy, fmvx, fmvy,
+                            fmqx, fmqy, *_
+                        ) = res
+
+                        ug_new, vg_new = cal_ugvg(
+                            fmu, fmv, fmqx, fmqy, kx_new, ky_new
+                        )
+
+                        result[5] = ug_new
+                        result[6] = vg_new
+                        y = result
+
+                        self.rlon[it + 1, ir, isrc, iz] = y[0]
+                        self.rlat[it + 1, ir, isrc, iz] = y[1]
+                        self.rzwn[it + 1, ir, isrc, iz] = y[2]
+                        self.rmwn[it + 1, ir, isrc, iz] = y[3]
+                        self.ramp[it + 1, ir, isrc, iz] = y[4]
+                        self.rug[it + 1, ir, isrc, iz] = y[5]
+                        self.rvg[it + 1, ir, isrc, iz] = y[6]
+
+    def core_ray_run_numpy(self):
+        """Integrate the ray ensemble using vectorized fixed-step RK4."""
+        y = np.array(
+            [
+                self.rlon[0, :, :, :],
+                self.rlat[0, :, :, :],
+                self.rzwn[0, :, :, :],
+                self.rmwn[0, :, :, :],
+                self.ramp[0, :, :, :],
+            ],
+            dtype=self.all_dtype
+        )
+
+        for it in range(self.nt - 1):
+            progress_bar(it, self.nt - 1)
+
+            result, err, ug_rk4, vg_rk4 = self.rk4_step(
+                y, mode="numpy"
+            )
+
+            lon_new = result[0]
+            lat_new = result[1]
+            kx_new = result[2]
+            ky_new = result[3]
+            amp_new = result[4]
+
+            invalid_lat = np.abs(lat_new) >= 0.5 * pi
+            for arr in (lon_new, lat_new, kx_new, ky_new, amp_new):
+                arr[invalid_lat] = np.nan
+
+            ddis = cal_dis(
+                lon_new, lat_new,
+                self.rlon[it], self.rlat[it]
+            )
+            excessive_displacement = np.abs(ddis) >= self.cut_off[0]
+
+            for arr in (lon_new, lat_new, kx_new, ky_new, amp_new):
+                arr[excessive_displacement] = np.nan
+
+            if np.isnan(lon_new).all():
+                break
+
+            dead = (
+                ~np.isfinite(lon_new)
+                | ~np.isfinite(lat_new)
+                | ~np.isfinite(kx_new)
+                | ~np.isfinite(ky_new)
+            )
+            ug_rk4 = np.where(dead, np.nan, ug_rk4)
+            vg_rk4 = np.where(dead, np.nan, vg_rk4)
+
+            self.rlon[it + 1] = lon_new
+            self.rlat[it + 1] = lat_new
+            self.rzwn[it + 1] = kx_new
+            self.rmwn[it + 1] = ky_new
+            self.ramp[it + 1] = amp_new
+            self.rug[it + 1] = ug_rk4
+            self.rvg[it + 1] = vg_rk4
+
+            y = np.array(
+                [lon_new, lat_new, kx_new, ky_new, amp_new],
+                dtype=self.all_dtype
+            )
+
+    def core_ray_run_rk45(self):
+        """Integrate the ray ensemble using the adaptive RK45 solver."""
+        y_initial = np.array(
+            [
+                self.rlon[0, :, :, :],
+                self.rlat[0, :, :, :],
+                self.rzwn[0, :, :, :],
+                self.rmwn[0, :, :, :],
+                self.ramp[0, :, :, :],
+            ],
+            dtype=self.all_dtype
+        )
+
+        t0 = 0.0
+        n_vars = y_initial.shape[0]
+        y = y_initial.reshape((n_vars, -1))
+
+        def fun(t, y_flat):
+            """Return flattened tendencies for the adaptive solver."""
+            y_array = y_flat.reshape((n_vars, -1, 1, 1))
+            dx, _ = self.diffun_numpy(y_array)
+            return dx[:5].reshape((n_vars, -1))
+
+        solver = RK45(
+            fun,
+            t0,
+            y,
+            self.tstep,
+            rtol=self.rtol,
+            atol=self.atol,
+            all_dtype=self.all_dtype,
+            Global_Minstep=self.MinStepFactor * self.tstep
+        )
+
+        t_eval = np.arange(self.nt) * self.tstep[0]
+        if t_eval[-1] > self.ttotal:
+            t_eval[-1] = self.ttotal
+        t_eval = np.asarray(t_eval, dtype=self.all_dtype)
+
+        for i in range(1, len(t_eval)):
+            progress_bar(i - 1, self.nt - 1)
+
+            solver.t_bound = t_eval[i]
+            solver.status = "running"
+            status = None
+
+            while status is None:
+                solver.step()
+
+                if solver.status == "finished":
+                    status = 0
+                elif solver.status == "failed":
+                    status = -1
+                    break
+
+                y = solver.y
+
+            if status == -1:
+                break
+
+            result = y.reshape(
+                (n_vars, 3, self.nsource, self.nzwn)
+            )
+
+            lon_new = result[0]
+            lat_new = result[1]
+            kx_new = result[2]
+            ky_new = result[3]
+            amp_new = result[4]
+
+            invalid_lat = np.abs(lat_new) >= 0.5 * pi
+            for arr in (lon_new, lat_new, kx_new, ky_new, amp_new):
+                arr[invalid_lat] = np.nan
+
+            ddis = cal_dis(
+                lon_new, lat_new,
+                self.rlon[i - 1], self.rlat[i - 1]
+            )
+            excessive_displacement = np.abs(ddis) >= self.cut_off[0]
+
+            for arr in (lon_new, lat_new, kx_new, ky_new, amp_new):
+                arr[excessive_displacement] = np.nan
+
+            if np.isnan(lon_new).all():
+                break
+
+            res = self.bs.cal_bs_mercator_point(
+                lon_new.reshape(-1),
+                lat_new.reshape(-1),
+                mode="numpy"
+            )
+            if res is None:
+                break
+
+            (
+                fmu, fmv, fmux, fmuy, fmvx, fmvy,
+                fmqx, fmqy, *_
+            ) = res
+
+            ug_new, vg_new = cal_ugvg(
+                fmu.reshape(result[0].shape),
+                fmv.reshape(result[0].shape),
+                fmqx.reshape(result[0].shape),
+                fmqy.reshape(result[0].shape),
+                kx_new, ky_new, mode="extent"
+            )
+
+            self.rlon[i] = lon_new
+            self.rlat[i] = lat_new
+            self.rzwn[i] = kx_new
+            self.rmwn[i] = ky_new
+            self.ramp[i] = amp_new
+            self.rug[i] = ug_new
+            self.rvg[i] = vg_new
+
+            solver.y = np.array(
+                [lon_new, lat_new, kx_new, ky_new, amp_new],
+                dtype=self.all_dtype
+            ).reshape((n_vars, -1))
+
+    def core_ray_run(self, mode="original"):
+        """Run ray integration using the selected numerical method."""
+        if mode == "original":
+            self.core_ray_run_original()
+        elif mode == "numpy":
+            self.core_ray_run_numpy()
+        elif mode == "numpy_rk45":
+            self.core_ray_run_rk45()
+        else:
+            raise ValueError(f"Unsupported ray-integration mode: {mode}")
+
+    def ray_run(
+        self,
+        mode="original",
+        inte_method="",
+        root_method="Fortran",
+        debug=False,
+        debug_file=None,
+    ):
+        """
+        Initialize and integrate the ray ensemble.
+
+        Parameters
+        ----------
+        mode : str
+            Initialization and integration mode: 'original' or 'numpy'.
+        inte_method : str
+            Set to 'rk45' to use adaptive RK45 integration.
+        root_method : str
+            Method used to calculate meridional-wavenumber roots.
+        debug : bool
+            Whether to load reference initial conditions for debugging.
+        debug_file : str, optional
+            NetCDF file containing reference initial conditions.
+        """
+        self.ray_initial(mode=mode, root_method=root_method)
+
+        if debug and debug_file is not None:
+            try:
+                self.load_init_from_precal_nc(debug_file)
+                print("Reference initial conditions loaded for debugging.")
+            except (OSError, KeyError, ValueError) as exc:
+                print(f"Warning: could not load debugging initial conditions: {exc}")
+
+        if inte_method == "rk45":
+            mode = mode + "_rk45"
+
+        self.core_ray_run(mode=mode)
+
+    def output(self, ncfile):
+        """
+        Write ray-tracing results to a NetCDF file.
+
+        Longitudes and latitudes are converted from radians to degrees
+        before being written.
+        """
+        out_type = self.all_dtype
+
+        with Dataset(ncfile, "w") as ds:
+            ds.createDimension("zwn", self.nzwn)
+            ds.createDimension("source", self.nsource)
+            ds.createDimension("root", 3)
+            ds.createDimension("time", self.nt)
+
+            zwn_var = ds.createVariable("zwn", out_type, ("zwn",))
+            zwn_var[:] = self.zwn
+
+            source_var = ds.createVariable(
+                "source_index", "i4", ("source",)
+            )
+            source_var[:] = np.arange(self.nsource)
+
+            time_var = ds.createVariable(
+                "time_index", "i4", ("time",)
+            )
+            time_var[:] = np.arange(self.nt)
+
+            dimensions = ("time", "root", "source", "zwn")
+
+            rlon_var = ds.createVariable("rlon", out_type, dimensions)
+            rlat_var = ds.createVariable("rlat", out_type, dimensions)
+            rzwn_var = ds.createVariable("rzwn", out_type, dimensions)
+            rmwn_var = ds.createVariable("rmwn", out_type, dimensions)
+            ramp_var = ds.createVariable("ramp", out_type, dimensions)
+            rug_var = ds.createVariable("rug", out_type, dimensions)
+            rvg_var = ds.createVariable("rvg", out_type, dimensions)
+
+            rlon_var[:] = self.rlon * rad2deg
+            rlat_var[:] = self.rlat * rad2deg
+            rzwn_var[:] = self.rzwn
+            rmwn_var[:] = self.rmwn
+            ramp_var[:] = self.ramp
+            rug_var[:] = self.rug
+            rvg_var[:] = self.rvg
+
+            rlon_var.units = "degrees_east"
+            rlat_var.units = "degrees_north"
+            rzwn_var.units = "model_wavenumber_units"
+            rmwn_var.units = "model_wavenumber_units"
+            ramp_var.long_name = "wave amplitude"
+            rug_var.units = "m s-1"
+            rvg_var.units = "m s-1"
+
+            ds.description = (
+                "Barotropic Rossby wave ray-tracing results."
+            )
+            ds.integration_time_step_seconds = float(self.tstep[0])
+            ds.total_integration_time_seconds = float(self.ttotal)
+
+    def clean(self):
+        """Release the background-state object and ray-tracing arrays."""
+        self.bs.clean()
+
+        attributes = [
+            "rlon", "rlat", "rzwn", "rmwn", "ramp",
+            "rug", "rvg", "source_lon", "source_lat", "zwn"
+        ]
+
+        for attr in attributes:
+            if hasattr(self, attr):
+                delattr(self, attr)
