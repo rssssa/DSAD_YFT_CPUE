@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 """
+@author: zgj
+"""
+"""
 SWIDI-leading ocean–atmosphere regression analysis.
 
 Purpose
