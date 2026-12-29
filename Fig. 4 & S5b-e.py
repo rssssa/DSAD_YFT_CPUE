@@ -2,16 +2,6 @@
 """
 @author: zgj
 """
-from pathlib import Path
-import warnings
-import numpy as np
-import pandas as pd
-import xarray as xr
-import matplotlib.pyplot as plt
-import cartopy.crs as ccrs
-import cartopy.feature as cfeature
-from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
-from scipy.stats import t as student_t
 # =============================================================================
 # SWIDI–atmospheric/oceanic lagged regression (0, 3, 6, 9 months)
 #
@@ -33,6 +23,16 @@ from scipy.stats import t as student_t
 # Outputs: Fig. 4a–d 925-hPa radial wind, Fig. S5b–e SLP, Fig. 4e–h SST/10-m wind;
 # grid-point slopes, correlations, p values and N_eff as NetCDF.
 # =============================================================================
+from pathlib import Path
+import warnings
+import numpy as np
+import pandas as pd
+import xarray as xr
+import matplotlib.pyplot as plt
+import cartopy.crs as ccrs
+import cartopy.feature as cfeature
+from cartopy.mpl.ticker import LongitudeFormatter, LatitudeFormatter
+from scipy.stats import t as student_t
 
 # ------------------------------ USER SETTINGS -------------------------------
 # Project directory (the directory containing this script)
