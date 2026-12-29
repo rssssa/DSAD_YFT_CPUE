@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Annual time-series comparison and Pearson correlation analysis.
-
 @author: zgj
+"""
+"""Annual time-series comparison and Pearson correlation analysis.
 
 Input data:
     A CSV file containing annual observations for two time series.
