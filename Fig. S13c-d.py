@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Reproducible DSAD-related SST composite analysis and SWID field-significance test.
+@author: zgj
+"""
+"""Reproducible DSAD-related SST composite analysis and SWID field-significance test.
 
 Purpose
 -------
