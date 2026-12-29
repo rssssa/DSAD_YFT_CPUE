@@ -1,7 +1,8 @@
-#DSAD-YFT CPUE expanding-window conditional hindcasts
 # -*- coding: utf-8 -*-
 """
-DSAD-YFT CPUE expanding-window conditional hindcasts
+@author: zgj
+"""
+"""DSAD-YFT CPUE expanding-window conditional hindcasts
 ===================================================
 
 Fifteen forecasting schemes (evaluated over the years specified in VALIDATION_WINDOWS):
