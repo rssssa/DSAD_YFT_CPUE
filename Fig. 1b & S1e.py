@@ -2,10 +2,6 @@
 """
 @author: zgj
 """
-# -*- coding: utf-8 -*-
-"""
-@author: zgj
-"""
 # =============================================================================
 # SST–YFT CPUE lagged correlation analysis (1969–2021)
 #
@@ -14,7 +10,8 @@
 #
 # SST preprocessing:
 # Sea-ice masking -> monthly climatology removal ->
-# annual mean anomalies -> grid-point linear detrending.
+# grid-point linear detrending of the monthly anomaly series ->
+# annual mean anomalies.
 #
 # Grid-point Pearson correlations between SST(t−1) and YFT CPUE(t).
 # Statistical significance is assessed using a two-sided t test
@@ -99,8 +96,13 @@ ANALYSIS_BOXES = [
 # =============================================================================
 N_FULL_YEARS = FULL_END_YEAR - FULL_START_YEAR + 1
 N_YEARS = END_YEAR - START_YEAR + 1
+N_MONTHS = N_YEARS * 12
 SST_YEARS = np.arange(START_YEAR, END_YEAR + 1)
 YFT_YEARS = np.arange(START_YEAR + 1, END_YEAR + 2)
+
+# Minimum number of valid months required for the per-cell monthly detrending
+# (36 months = 3 years, equivalent to the previous ">= 3 valid years" rule).
+MIN_VALID_MONTHS = 36
 
 if not REFERENCE_SST_FILE.exists():
     raise FileNotFoundError(
@@ -178,7 +180,7 @@ sst_monthly = sst_monthly.reshape(
 
 
 # =============================================================================
-# 4. Mask sea ice, remove the seasonal cycle, compute annual anomalies
+# 4. Mask sea ice and remove the seasonal cycle (monthly anomalies)
 # =============================================================================
 ice_mask = np.isclose(sst_monthly, ICE_VALUE)
 sst_monthly[ice_mask] = np.nan
@@ -191,27 +193,39 @@ with warnings.catch_warnings():
     warnings.simplefilter("ignore", category=RuntimeWarning)
     monthly_climatology = np.nanmean(sst_monthly, axis=0)
 
+# Removing the monthly climatology first is required so that the subsequent
+# linear fit is not dominated by the seasonal cycle.
 sst_monthly_anomaly = sst_monthly - monthly_climatology[None, :, :, :]
 
-with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=RuntimeWarning)
-    sst_annual_anomaly = np.nanmean(sst_monthly_anomaly, axis=1)
-
 
 # =============================================================================
-# 5. Remove the linear trend at each grid cell
+# 5. Detrend the monthly anomaly series at each grid cell, then average to annual
 # =============================================================================
-sst_detrended = np.full_like(sst_annual_anomaly, np.nan, dtype=float)
+# Time axis: consecutive months from START_YEAR-01 to END_YEAR-12 (624 months).
+MONTH_INDEX = np.arange(N_MONTHS, dtype=float)
+
+monthly_flat = sst_monthly_anomaly.reshape(
+    N_MONTHS, EXPECTED_NLAT, EXPECTED_NLON
+)
+monthly_detrended = np.full(monthly_flat.shape, np.nan, dtype=float)
 
 for i in range(EXPECTED_NLAT):
     for j in range(EXPECTED_NLON):
-        series = sst_annual_anomaly[:, i, j]
+        series = monthly_flat[:, i, j]
         valid = np.isfinite(series)
-        if valid.sum() < 3:
+        if valid.sum() < MIN_VALID_MONTHS:
             continue
-        coefficients = np.polyfit(SST_YEARS[valid], series[valid], deg=1)
-        fitted_trend = np.polyval(coefficients, SST_YEARS[valid])
-        sst_detrended[valid, i, j] = series[valid] - fitted_trend
+        coefficients = np.polyfit(MONTH_INDEX[valid], series[valid], deg=1)
+        fitted_trend = np.polyval(coefficients, MONTH_INDEX[valid])
+        monthly_detrended[valid, i, j] = series[valid] - fitted_trend
+
+# Annual mean anomalies are formed AFTER the monthly detrending.
+with warnings.catch_warnings():
+    warnings.simplefilter("ignore", category=RuntimeWarning)
+    sst_detrended = np.nanmean(
+        monthly_detrended.reshape(N_YEARS, 12, EXPECTED_NLAT, EXPECTED_NLON),
+        axis=1,
+    )
 
 sst_lagged = sst_detrended
 
@@ -365,7 +379,7 @@ def compute_correlation_map(yft_cpue, label):
                 t_stat = np.inf if r_value > 0 else -np.inf
             else:
                 t_stat = r_value * np.sqrt(dof / (1.0 - r_value**2))
-            
+
             p_value = 2.0 * t_dist.sf(abs(t_stat), df=dof)
 
             correlation[i, j] = r_value
