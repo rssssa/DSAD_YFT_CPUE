@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """
+@author: zgj
+"""
 Plot Rossby wave rays and geopotential-height regression patterns
 associated with the Drake Passage–Southwest Atlantic SST Dipole (DSAD).
 
