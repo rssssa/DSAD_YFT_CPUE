@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Multiple linear regression models evaluating the
+@author: zgj
+"""
+"""Multiple linear regression models evaluating the
 additional contribution of DSAD to YFT CPUE variability.
 
 For CEE manuscript submission.
