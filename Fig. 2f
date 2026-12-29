@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """
+@author: zgj
+"""
 Rossby wave-ray propagation and geopotential-height regression analysis.
 
 Scientific purpose
