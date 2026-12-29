@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Partial correlation analysis controlling for a specified variable
+@author: zgj
+"""
+"""Partial correlation analysis controlling for a specified variable
 =================================================================
 
 Purpose
