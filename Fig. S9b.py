@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Grid-point partial correlation between a climate index and sea-surface
+@author: zgj
+"""
+"""Grid-point partial correlation between a climate index and sea-surface
 temperature (SST), controlling for a second climate index.
 
 Purpose
