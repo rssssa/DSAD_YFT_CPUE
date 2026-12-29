@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Integrated robustness analysis of pairwise relationships among DSAD, SWID,
+@author: zgj
+"""
+"""Integrated robustness analysis of pairwise relationships among DSAD, SWID,
 and yellowfin tuna (YFT) CPUE.
 
 Analyses:
