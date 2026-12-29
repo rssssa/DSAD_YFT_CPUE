@@ -1,3 +1,7 @@
+# -*- coding: utf-8 -*-
+"""
+@author: zgj
+"""
 """31-year moving-window correlation analysis
 ================================================
 
