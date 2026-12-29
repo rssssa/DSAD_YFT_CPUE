@@ -3,26 +3,22 @@
 @author: zgj
 """
 # =============================================================================
-# Interpolated YFT CPUE and fishing-ground longitudinal centroid (1970–2021)
+# YFT CPUE fishing-ground longitudinal centroid (1970–2021)
 #
-# Input: monthly interpolated YFT CPUE over the tropical Pacific
-# (140°E–85°W, 20°S–20°N; 5° × 5° grid).
+# Input: the NetCDF written by the CPUE preprocessing script (the same run
+# that produces Fig. 1a and Fig. S1c), containing
+#   CPUE_original     (52, 12, 9, 28)  -- un-interpolated monthly field
+#   CPUE_interpolated (52, 12, 9, 28)  -- gap-filled monthly field
+# over the tropical Pacific (140°E–85°W, 20°S–20°N; 5° × 5° grid).
 #
-# Monthly CPUE -> annual mean CPUE ->
-# latitude-averaged longitudinal CPUE profiles.
+# For each field the chain is:
+#   monthly CPUE -> annual mean CPUE ->
+#   latitude-averaged longitudinal CPUE profile ->
+#   CPUE-weighted mean longitude (annual fishing-ground centroid).
 #
-# The annual fishing-ground longitudinal centroid is calculated
-# as the CPUE-weighted mean longitude of each annual profile.
-#
-# Annual CPUE climatology, anomalies, and grid-point linear
-# detrending are also calculated for reproducibility.
-# The centroid itself is calculated from annual mean CPUE,
-# rather than detrended CPUE anomalies.
-#
-# Outputs:
-# Longitude–year CPUE distribution with annual centroid (PDF),
-# annual centroid coordinates (CSV), longitudinal CPUE profiles
-# (CSV), and detrended annual CPUE anomalies (NPY).
+# Outputs (per field):
+#   Longitude–year CPUE distribution with annual centroid (PDF),
+#   annual centroid coordinates (CSV), longitudinal CPUE profiles (CSV).
 # =============================================================================
 from pathlib import Path
 import warnings
@@ -32,19 +28,26 @@ import xarray as xr
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from mpl_toolkits.axes_grid1 import make_axes_locatable
-from scipy import stats
+
 # =============================================================================
 # 0. User settings
 # =============================================================================
 # Project directory (the directory containing this script)
 PROJECT_DIR = Path(__file__).resolve().parent
 
-# Input NetCDF file containing monthly interpolated YFT CPUE data.
-# Replace the generic filename with the name of the corresponding input file.
-INPUT_NETCDF = PROJECT_DIR / "input_data.nc"
+# Input NetCDF written by the preprocessing script (Fig1a / FigS1c step).
+INPUT_NETCDF = (
+    PROJECT_DIR / "outputs" / "YFT_CPUE_original_interpolated_1970_2021.nc"
+)
 
 # Directory for generated output files
-OUTPUT_DIR = PROJECT_DIR / "output"
+OUTPUT_DIR = PROJECT_DIR / "outputs"
+
+# Fields to process: (file tag, NetCDF variable name, figure title)
+FIELDS = [
+    ("original", "CPUE_original", "Original CPUE"),
+    ("interpolated", "CPUE_interpolated", "Interpolated CPUE"),
+]
 
 SAVE_FIGURE = True
 FIGURE_DPI = 300
@@ -60,52 +63,47 @@ CUSTOM_CMAP = ListedColormap(CUSTOM_COLORS)
 CPUE_LEVELS = np.arange(1, 8, 1)  # original discrete boundaries
 
 # =============================================================================
-# 1. Read interpolated monthly CPUE
+# 1. Read the original and interpolated monthly CPUE fields
 # =============================================================================
 def read_cpue_fields(path):
+    """Read CPUE_original and CPUE_interpolated from the preprocessing NetCDF."""
     if not path.exists():
         raise FileNotFoundError(f"Input NetCDF not found: {path}")
+    fields = {}
+    expected = (len(YEARS), 12, len(TARGET_LAT), len(TARGET_LON))
     with xr.open_dataset(path) as ds:
-        variable = "CPUE_interpolated"
-        if variable not in ds:
-            raise KeyError(f"Missing variable '{variable}' in {path}")
-        da = ds[variable].transpose("year", "month", "lat", "lon")
-        if not np.array_equal(da.year.values, YEARS):
-            raise ValueError("Unexpected years for CPUE_interpolated")
-        if not np.allclose(da.lat.values, TARGET_LAT):
-            raise ValueError("Unexpected latitudes for CPUE_interpolated")
-        if not np.allclose(da.lon.values, TARGET_LON):
-            raise ValueError("Unexpected longitudes for CPUE_interpolated")
-        values = da.values.astype(float)
-        expected = (len(YEARS), 12, len(TARGET_LAT), len(TARGET_LON))
-        if values.shape != expected:
-            raise ValueError(f"Input shape {values.shape}, expected {expected}")
-    return values
+        for tag, variable, _ in FIELDS:
+            if variable not in ds:
+                raise KeyError(
+                    f"Missing variable '{variable}' in {path}. "
+                    f"Available variables: {list(ds.data_vars)}"
+                )
+            da = ds[variable].transpose("year", "month", "lat", "lon")
+            if not np.array_equal(da.year.values, YEARS):
+                raise ValueError(f"Unexpected years for {variable}")
+            if not np.allclose(da.lat.values, TARGET_LAT):
+                raise ValueError(f"Unexpected latitudes for {variable}")
+            if not np.allclose(da.lon.values, TARGET_LON):
+                raise ValueError(f"Unexpected longitudes for {variable}")
+            values = da.values.astype(float)
+            if values.shape != expected:
+                raise ValueError(
+                    f"Input shape {values.shape} for {variable}, "
+                    f"expected {expected}"
+                )
+            fields[tag] = values
+    return fields
 
 # =============================================================================
-# 2. Annual CPUE, climatology, anomalies and detrended anomalies
+# 2. Annual mean CPUE
 # =============================================================================
-def process_cpue(monthly_cpue):
+def annual_mean(monthly_cpue):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
-        annual = np.nanmean(monthly_cpue, axis=1)
-        climatology = np.nanmean(annual, axis=0)
-    anomaly = annual - climatology[None, :, :]
-
-    flat = anomaly.reshape(len(YEARS), -1)
-    detrended = np.full_like(flat, np.nan, dtype=float)
-    time = np.arange(len(YEARS))
-    for i in range(flat.shape[1]):
-        series = flat[:, i]
-        valid = np.isfinite(series)
-        if valid.sum() >= 2:
-            slope, intercept, *_ = stats.linregress(time[valid], series[valid])
-            detrended[valid, i] = series[valid] - (slope * time[valid] + intercept)
-    detrended = detrended.reshape(annual.shape)
-    return annual, climatology, anomaly, detrended
+        return np.nanmean(monthly_cpue, axis=1)  # year x lat x lon
 
 # =============================================================================
-# 3. Longitude profile and centroid (unchanged definition)
+# 3. Longitude profile and centroid
 # =============================================================================
 def calculate_centroid(annual_cpue):
     with warnings.catch_warnings():
@@ -125,7 +123,7 @@ def calculate_centroid(annual_cpue):
 # =============================================================================
 # 4. Plot the longitude-year CPUE field and centroid line
 # =============================================================================
-def plot_centroid(lon_profile, centroid_360, output_path):
+def plot_centroid(lon_profile, centroid_360, output_path, title=None):
     lon = TARGET_LON.astype(float)
     years = YEARS.astype(float)
     lon_edges = np.concatenate((
@@ -144,6 +142,9 @@ def plot_centroid(lon_profile, centroid_360, output_path):
     )
     ax.plot(centroid_360, YEARS, color="black", linewidth=2,
             label="Fishing Ground Center")
+
+    if title:
+        ax.set_title(title, fontsize=12)
 
     ax.set_yticks(np.arange(START_YEAR, END_YEAR, 10))
     ax.set_ylim(START_YEAR, END_YEAR)
@@ -169,36 +170,43 @@ def plot_centroid(lon_profile, centroid_360, output_path):
     plt.close(fig)
 
 # =============================================================================
-# 5. Run interpolated field only
+# 5. Run both fields
 # =============================================================================
 def main():
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    monthly_cpue = read_cpue_fields(INPUT_NETCDF)
-    annual, climatology, anomaly, detrended = process_cpue(monthly_cpue)
-    lon_profile, centroid_360, centroid_deg = calculate_centroid(annual)
+    fields = read_cpue_fields(INPUT_NETCDF)
 
-    plot_centroid(
-        lon_profile, centroid_360,
-        OUTPUT_DIR / "YFT_CPUE_fishing_ground_centroid_interpolated.pdf"
-    )
+    for tag, variable, title in FIELDS:
+        print(f"\n--- {variable} ({tag}) ---")
+        monthly_cpue = fields[tag]
+        annual = annual_mean(monthly_cpue)
+        lon_profile, centroid_360, centroid_deg = calculate_centroid(annual)
 
-    results = pd.DataFrame({
-        "Year": YEARS,
-        "GY": centroid_deg,
-        "GY_360": centroid_360,
-    })
-    results.to_csv(
-        OUTPUT_DIR / "YFT_CPUE_fishing_ground_centroid_interpolated_1970_2021.csv",
-        index=False,
-    )
-    pd.DataFrame(lon_profile, index=YEARS, columns=TARGET_LON).rename_axis(
-        index="Year", columns="Longitude_E"
-    ).to_csv(OUTPUT_DIR / "YFT_CPUE_longitude_profile_interpolated.csv")
-    np.save(OUTPUT_DIR / "YFT_CPUE_annual_detrended_interpolated.npy", detrended)
+        plot_centroid(
+            lon_profile, centroid_360,
+            OUTPUT_DIR / f"YFT_CPUE_fishing_ground_centroid_{tag}.pdf",
+            title=title,
+        )
 
-    print(results.to_string(index=False))
-    print("Interpolated centroid outputs saved to:", OUTPUT_DIR)
+        results = pd.DataFrame({
+            "Year": YEARS,
+            "GY": centroid_deg,
+            "GY_360": centroid_360,
+        })
+        results.to_csv(
+            OUTPUT_DIR
+            / f"YFT_CPUE_fishing_ground_centroid_{tag}_{START_YEAR}_{END_YEAR}.csv",
+            index=False,
+        )
+        pd.DataFrame(lon_profile, index=YEARS, columns=TARGET_LON).rename_axis(
+            index="Year", columns="Longitude_E"
+        ).to_csv(OUTPUT_DIR / f"YFT_CPUE_longitude_profile_{tag}.csv")
+
+        print(results.to_string(index=False))
+
+    print("Centroid outputs saved to:", OUTPUT_DIR)
 
 
 if __name__ == "__main__":
+    main()
     main()
