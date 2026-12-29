@@ -24,7 +24,6 @@
 # annual centroid coordinates (CSV), longitudinal CPUE profiles
 # (CSV), and detrended annual CPUE anomalies (NPY).
 # =============================================================================
-
 from pathlib import Path
 import warnings
 import numpy as np
