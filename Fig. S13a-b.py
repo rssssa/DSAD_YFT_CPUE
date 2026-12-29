@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Reproducible lagged SST–YFT CPUE correlation and directional AR(1)
+@author: zgj
+"""
+"""Reproducible lagged SST–YFT CPUE correlation and directional AR(1)
 Monte Carlo field-significance analysis.
 
 Purpose
