@@ -2,6 +2,7 @@
 """
 @author: zgj
 """
+# =============================================================================
 # Tropical Pacific YFT CPUE preprocessing (1970–2021).
 # Aggregate catch and effort by year, month and cell for each data source.
 # Apply source-specific 3-sigma screening, align coordinates and merge grids.
@@ -9,7 +10,6 @@
 # Detrend each tropical cell's monthly series, then average by year and region.
 
 from pathlib import Path
-
 import numpy as np
 import pandas as pd
 from scipy.ndimage import convolve
