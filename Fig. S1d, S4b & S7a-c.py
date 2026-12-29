@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Lead–lag correlation analysis between two annual time series.
+@author: zgj
+"""
+"""Lead–lag correlation analysis between two annual time series.
 
 Input data:
     A CSV file containing annual observations of two time series.
