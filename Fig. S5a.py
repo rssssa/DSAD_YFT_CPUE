@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Longitude–lag regression of sea-level pressure (SLP) onto an annual
+@author: zgj
+"""
+"""Longitude–lag regression of sea-level pressure (SLP) onto an annual
 climate index.
 
 Input data
