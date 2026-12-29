@@ -8,12 +8,11 @@
 # Apply source-specific 3-sigma screening, align coordinates and merge grids.
 # Fill monthly gaps on the merged Pacific grid before cropping the study area.
 # Detrend each tropical cell's monthly series, then average by year and region.
-
+# =============================================================================
 from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.ndimage import convolve
-
 # =============================================================================
 # 1. User settings
 # =============================================================================
