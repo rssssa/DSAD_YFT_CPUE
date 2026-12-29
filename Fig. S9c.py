@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Pearson correlation matrix and annotated heatmap.
+@author: zgj
+"""
+"""Pearson correlation matrix and annotated heatmap.
 
 Purpose:
     Quantify pairwise linear associations among a configurable set of
