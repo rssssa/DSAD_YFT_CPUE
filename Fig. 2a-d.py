@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-@author:zgj
+@author: zgj
 """
 # -*- coding: utf-8 -*-
 """
