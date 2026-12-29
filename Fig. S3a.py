@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+"""
+@author: zgj
+"""
 """Grid-point regression of geopotential height onto a climate index
 and construction of the South Atlantic–Indian Ocean teleconnection index
 (SAITI).
