@@ -2,8 +2,7 @@
 """
 @author: zgj
 """
-"""
-SWIDI-leading ocean–atmosphere regression analysis.
+"""SWIDI-leading ocean–atmosphere regression analysis.
 
 Purpose
 -------
