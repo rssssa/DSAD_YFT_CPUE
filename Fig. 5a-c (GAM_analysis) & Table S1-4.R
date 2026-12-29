@@ -1,3 +1,7 @@
+# -*- coding: utf-8 -*-
+"""
+@author: zgj
+"""
 # =============================================================================
 # Reproducible GAM analysis of annual gridded CPUE
 #
