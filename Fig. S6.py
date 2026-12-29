@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-Climatological Walker circulation and SWIDI-related Walker circulation
+@author: zgj
+"""
+"""Climatological Walker circulation and SWIDI-related Walker circulation
 regression at a 9-month displacement of the response window.
 
 Input data
